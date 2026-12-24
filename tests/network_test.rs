@@ -28,7 +28,7 @@ fn scratch(name: &str) -> PathBuf {
 fn spawn(name: &str) -> T {
     let keys = KeyPair::generate();
     let dir = scratch(name);
-    let node = Node::start(keys.public_key_hex(), 0, dir.clone()).unwrap();
+    let node = Node::start(&keys, 0, dir.clone()).unwrap();
     T { node, keys, dir }
 }
 
@@ -292,7 +292,7 @@ fn a_file_that_cannot_fit_is_refused_up_front_with_a_clear_reason() {
     let keys = KeyPair::generate();
     let dir = scratch("tiny");
     // A node that will keep at most 2MB of fragments, and knows no other nodes.
-    let node = Node::start_with_limit(keys.public_key_hex(), 0, dir.clone(), 2 * 1024 * 1024).unwrap();
+    let node = Node::start_with_limit(&keys, 0, dir.clone(), 2 * 1024 * 1024).unwrap();
     let other = KeyPair::generate();
 
     let src = random_file(&dir, "big.bin", 1024 * 1024, 9); // needs ~5MB here
@@ -362,12 +362,12 @@ fn the_store_limit_is_remembered_across_restarts() {
     let dir = scratch("limit");
     let mb = 1024 * 1024u64;
     {
-        let node = Node::start(keys.public_key_hex(), 0, dir.clone()).unwrap();
+        let node = Node::start(&keys, 0, dir.clone()).unwrap();
         assert_eq!(node.store_limit_bytes(), 2048 * mb);
         node.set_store_limit(6000 * mb);
         node.shutdown();
     }
-    let node = Node::start(keys.public_key_hex(), 0, dir).unwrap();
+    let node = Node::start(&keys, 0, dir).unwrap();
     assert_eq!(node.store_limit_bytes(), 6000 * mb);
 }
 
@@ -460,11 +460,15 @@ fn an_advertised_address_is_what_other_nodes_use() {
 
     // Changes reach peers without a restart. No port means the node's own port.
     b.node.set_advertised_addr(Some("other.example".into())).unwrap();
-    b.node.announce_to("127.0.0.1", a.node.port).unwrap();
+    b.node.announce_to("127.0.0.1", a.node.port, None).unwrap();
     assert_eq!(address_of(&a, &b), ("other.example".to_string(), b.node.port));
 
+    // Once nothing is advertised, a no longer keeps an address where b does not answer.
+    b.node.set_advertised_addr(Some("127.0.0.1:1".into())).unwrap();
+    b.node.announce_to("127.0.0.1", a.node.port, None).unwrap();
+    assert_eq!(address_of(&a, &b), ("127.0.0.1".to_string(), 1));
     b.node.set_advertised_addr(None).unwrap();
-    b.node.announce_to("127.0.0.1", a.node.port).unwrap();
+    b.node.announce_to("127.0.0.1", a.node.port, None).unwrap();
     assert_eq!(address_of(&a, &b), ("127.0.0.1".to_string(), b.node.port));
 }
 
@@ -473,7 +477,7 @@ fn an_advertised_address_is_validated_and_remembered() {
     let keys = KeyPair::generate();
     let dir = scratch("advertise");
     {
-        let node = Node::start(keys.public_key_hex(), 0, dir.clone()).unwrap();
+        let node = Node::start(&keys, 0, dir.clone()).unwrap();
         node.set_advertised_addr(Some("node.example:9000".into())).unwrap();
         for bad in ["", ":9000", "node.example:port", "node.example:0", "node.example:99999", "::1"] {
             assert!(node.set_advertised_addr(Some(bad.into())).is_err(), "should refuse '{}'", bad);
@@ -481,7 +485,7 @@ fn an_advertised_address_is_validated_and_remembered() {
         assert_eq!(node.advertised_addr().as_deref(), Some("node.example:9000"), "a refused address changes nothing");
         node.shutdown();
     }
-    let node = Node::start(keys.public_key_hex(), 0, dir).unwrap();
+    let node = Node::start(&keys, 0, dir).unwrap();
     assert_eq!(node.advertised_addr().as_deref(), Some("node.example:9000"));
 }
 

@@ -96,7 +96,7 @@ fn run() -> Result<(), String> {
     let my_hex = keys.public_key_hex();
     println!("\nYour public key:\n{}\n", my_hex);
 
-    let node = Node::start(my_hex.clone(), port, dir.clone())?;
+    let node = Node::start(&keys, port, dir.clone())?;
 
     // Joining: one address of any running node is enough.
     let saved = node.saved_bootstrap();

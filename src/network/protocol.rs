@@ -14,13 +14,12 @@ pub struct PeerWire {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type")]
 pub enum Message {
+    // Neither side states its key here: the channel has already proven it.
     Announce { 
-        public_key: String, 
         port: u16,
         advertised_addr: Option<String>, 
     },
     Welcome { 
-        public_key: String, 
         peers: Vec<PeerWire>,
         advertised_addr: Option<String>, 
     },
