@@ -164,6 +164,13 @@ impl FragmentStore {
         })
     }
 
+    /// Drops a position from the index and gives its space back.
+    fn forget(&mut self, position: &str) {
+        if let Some((_, size)) = self.index.remove(position) {
+            self.bytes = self.bytes.saturating_sub(size);
+        }
+    }
+
     pub fn delete(&mut self, position: &str, token: &[u8; 32]) -> Result<(), String> {
         if !is_valid_position(position) {
             return Err("Invalid position".to_string());
@@ -179,16 +186,16 @@ impl FragmentStore {
                 let expires = u64::from_be_bytes(head[1..9].try_into().unwrap());
                 if version != FRAGMENT_VERSION || expires > now_secs() + MAX_TTL_SECS {
                     let _ = fs::remove_file(self.path_for(position));
-                    self.index.remove(position);
+                    self.forget(position);
                     return Ok(());
                 }
             } else {
                 let _ = fs::remove_file(self.path_for(position));
-                self.index.remove(position);
+                self.forget(position);
                 return Ok(());
             }
         } else {
-            self.index.remove(position);
+            self.forget(position);
             return Ok(());
         }
 
@@ -205,9 +212,7 @@ impl FragmentStore {
             return Err("Security: refused delete, wrong token".to_string());
         }
 
-        if let Some((_, size)) = self.index.remove(position) {
-            self.bytes = self.bytes.saturating_sub(size);
-        }
+        self.forget(position);
         let _ = fs::remove_file(self.path_for(position));
         Ok(())
     }
@@ -223,7 +228,7 @@ impl FragmentStore {
         let n = expired.len();
         for p in expired {
             let _ = fs::remove_file(self.path_for(&p));
-            self.index.remove(&p);
+            self.forget(&p);
         }
         n
     }
@@ -264,6 +269,28 @@ pub fn parse_addr(input: &str) -> Result<(String, u16), String> {
         }
         None => Ok((input.to_string(), DEFAULT_PORT)),
     }
+}
+
+/// Splits an advertised address into host and port. Without a port, `default_port` is used.
+fn parse_advertised(addr: &str, default_port: u16) -> Result<(String, u16), String> {
+    let addr = addr.trim();
+    let (host, port) = if addr.contains(':') {
+        parse_addr(addr)?
+    } else {
+        (addr.to_string(), default_port)
+    };
+    if host.is_empty() || host.contains(':') || host.contains(char::is_whitespace) || port == 0 {
+        return Err(format!("'{}' is not a valid address. Use host or host:port", addr));
+    }
+    Ok((host, port))
+}
+
+/// Where to reach a peer: its advertised address if it gave a usable one,
+/// otherwise the address we actually saw.
+fn peer_address(advertised: Option<String>, seen_host: String, seen_port: u16) -> (String, u16) {
+    advertised
+        .and_then(|a| parse_advertised(&a, seen_port).ok())
+        .unwrap_or((seen_host, seen_port))
 }
 
 pub struct Pool {
@@ -318,7 +345,7 @@ pub struct Node {
     pub store: Mutex<FragmentStore>,
     pub table: Mutex<NodeTable>,
     pub started: u64,
-    pub advertised_addr: Option<String>,
+    advertised_addr: Mutex<Option<String>>,
     shutdown: AtomicBool,
 }
 
@@ -348,7 +375,7 @@ impl Node {
             store: Mutex::new(store),
             table: Mutex::new(table),
             started: now_secs(),
-            advertised_addr: settings.advertised_addr,
+            advertised_addr: Mutex::new(settings.advertised_addr),
             shutdown: AtomicBool::new(false),
         });
 
@@ -404,12 +431,23 @@ impl Node {
         self.save_table();
     }
 
-    pub fn set_advertised_addr(&self, addr: Option<String>) {
-        let mut settings = load_settings(&self.dir);
-        settings.advertised_addr = addr;
-        if let Ok(d) = serde_json::to_string_pretty(&settings) {
-            let _ = fs::write(self.dir.join("settings.json"), d);
+    pub fn advertised_addr(&self) -> Option<String> {
+        self.advertised_addr.lock().unwrap().clone()
+    }
+
+    /// Takes effect at once: peers hear about it on the next gossip round.
+    pub fn set_advertised_addr(&self, addr: Option<String>) -> Result<(), String> {
+        let addr = addr.map(|a| a.trim().to_string());
+        if let Some(a) = &addr {
+            parse_advertised(a, self.port)?;
         }
+        let mut settings = load_settings(&self.dir);
+        settings.advertised_addr = addr.clone();
+        let data = serde_json::to_string_pretty(&settings).map_err(|e| e.to_string())?;
+        fs::write(self.dir.join("settings.json"), data)
+            .map_err(|e| format!("Failed to save settings: {}", e))?;
+        *self.advertised_addr.lock().unwrap() = addr;
+        Ok(())
     }
 
     pub fn known_nodes(&self) -> Vec<NodeEntry> { self.table.lock().unwrap().entries() }
@@ -422,7 +460,7 @@ impl Node {
             &Message::Announce { 
                 public_key: self.my_hex.clone(), 
                 port: self.port,
-                advertised_addr: self.advertised_addr.clone(),
+                advertised_addr: self.advertised_addr(),
             }, 
             &[]
         )?;
@@ -438,8 +476,8 @@ impl Node {
                 }
 
                 let mut table = self.table.lock().unwrap();
-                let stored_addr = advertised_addr.unwrap_or_else(|| host.to_string());
-                if !table.upsert_direct(NodeEntry::new(public_key, stored_addr, port)) {
+                let (peer_host, peer_port) = peer_address(advertised_addr, host.to_string(), port);
+                if !table.upsert_direct(NodeEntry::new(public_key, peer_host, peer_port)) {
                     return Err("The node gave an invalid identity".to_string());
                 }
                 table.merge_wire_peers(peers, host);
@@ -455,7 +493,8 @@ impl Node {
             if write_frame(&mut stream, &Message::Announce { 
                 public_key: self.my_hex.clone(), 
                 port: self.port,
-                advertised_addr: None 
+                // The peer stores whatever the latest announce says, so repeat our address here.
+                advertised_addr: self.advertised_addr(),
             }, &[]).is_ok() {
                 if let Ok((Message::Welcome { public_key, .. }, _)) = read_frame(&mut stream) {
                     return public_key.to_lowercase() == expected_key.to_lowercase();
@@ -498,16 +537,16 @@ impl Node {
                 let key = public_key.to_lowercase();
                 let mut table = self.table.lock().unwrap();
                 
-                let stored_addr = advertised_addr.unwrap_or(ip);
+                let (peer_host, peer_port) = peer_address(advertised_addr, ip, port);
                 
-                if !table.upsert_direct(NodeEntry::new(key.clone(), stored_addr, port)) {
+                if !table.upsert_direct(NodeEntry::new(key.clone(), peer_host, peer_port)) {
                     return err("Invalid announce");
                 }
                 let peers = table.wire_entries(&key);
                 (Message::Welcome { 
                     public_key: self.my_hex.clone(), 
                     peers,
-                    advertised_addr: self.advertised_addr.clone(),
+                    advertised_addr: self.advertised_addr(),
                 }, Vec::new())
             }
             Message::Put { position, version, expires_at, token_hash } => {

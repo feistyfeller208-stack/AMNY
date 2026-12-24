@@ -24,7 +24,7 @@ Compared to existing tools:
 * **vs. IPFS:** IPFS is public by default. Anyone with the hash can download the file. AMNY is private by default; only the shared secret can locate the fragments.
 
 ## Status: Proof of Concept
-AMNY is currently in active development. The core cryptographic protocol is fully implemented and passes 28 automated tests, including adversarial security reviews. 
+AMNY is currently in active development. The core cryptographic protocol is fully implemented and passes 32 automated tests, including adversarial security reviews. 
 
 **What works:**
 * X25519 key exchange (via libsodium)

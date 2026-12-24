@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use amny::crypto::keys::{KeyPair, SharedSecret};
-use amny::henzi::fragment::{derive_position, now_secs, derive_delete_token};
+use amny::henzi::fragment::{derive_position, now_secs, derive_delete_token, FRAGMENT_VERSION};
 use amny::henzi::trace::HenziTrace;
 use amny::network::protocol::{read_frame, write_frame, Message};
 use amny::node::runtime::{dial, FragmentStore, Node};
@@ -67,10 +67,13 @@ fn an_occupied_position_cannot_be_overwritten() {
     let before = fs::read(frag_path(&b, &pos[0])).unwrap();
     let reply = ask(
         b.node.port,
-        Message::Put { position: pos[0].clone(), version: 1, expires_at: now_secs() + 1000, token_hash: [9u8; 32] },
+        Message::Put { position: pos[0].clone(), version: FRAGMENT_VERSION, expires_at: now_secs() + 1000, token_hash: [9u8; 32] },
         &[1u8; 100],
     );
-    assert!(matches!(reply, Message::Error { .. }), "overwrite must be refused, got {:?}", reply);
+    assert!(
+        matches!(&reply, Message::Error { message } if message.contains("already occupied")),
+        "overwrite must be refused because the position is taken, got {:?}", reply
+    );
     assert_eq!(fs::read(frag_path(&b, &pos[0])).unwrap(), before, "stored fragment must be unchanged");
 }
 
@@ -79,12 +82,17 @@ fn the_owner_can_still_delete_after_someone_tried_to_overwrite() {
     let (_a, b, pos, shared) = setup("d");
     let owner_token = derive_delete_token(shared.as_bytes(), &pos[0]);
     
-    ask(
+    let reply = ask(
         b.node.port,
-        Message::Put { position: pos[0].clone(), version: 1, expires_at: now_secs() + 1000, token_hash: [9u8; 32] },
+        Message::Put { position: pos[0].clone(), version: FRAGMENT_VERSION, expires_at: now_secs() + 1000, token_hash: [9u8; 32] },
         &[1u8; 100],
     );
-    ask(b.node.port, Message::Delete { position: pos[0].clone(), token: owner_token }, &[]);
+    assert!(
+        matches!(&reply, Message::Error { message } if message.contains("already occupied")),
+        "the overwrite must reach the occupied check, got {:?}", reply
+    );
+    let reply = ask(b.node.port, Message::Delete { position: pos[0].clone(), token: owner_token }, &[]);
+    assert!(matches!(reply, Message::Ack), "got {:?}", reply);
     assert!(!frag_path(&b, &pos[0]).exists(), "the real owner's token must still work");
 }
 

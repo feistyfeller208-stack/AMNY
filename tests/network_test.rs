@@ -6,10 +6,11 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use amny::crypto::keys::{KeyPair, SharedSecret};
-use amny::henzi::fragment::{derive_position, Fragment};
+use amny::henzi::fragment::{derive_position, now_secs, Fragment, FRAGMENT_VERSION};
 use amny::henzi::trace::{HenziTrace, CHUNK_SIZE};
 use amny::node::runtime::{FragmentStore, Node};
 use amny::node::transfer::{receive_next, sanitize_filename, send_file};
+use sha2::{Digest, Sha256};
 
 struct T {
     node: Arc<Node>,
@@ -373,26 +374,115 @@ fn the_store_limit_is_remembered_across_restarts() {
 #[test]
 fn delete_removes_files_even_if_they_are_not_in_the_memory_index() {
     let dir = scratch("ghost").join("fragments");
-    let pos = hex::encode([8u8; 32]); 
-    let token = [9u8; 32]; // A valid token
+    let pos = hex::encode([8u8; 32]);
+    let token = [9u8; 32];
 
     let mut store = FragmentStore::open(dir.clone(), 1024 * 1024).unwrap();
-    
+
     // 1. Create a valid fragment directly on disk, bypassing the store's index.
-    let mut path = dir.join(format!("{}.frag", pos));
-    let mut fake_file = std::fs::File::create(&path).unwrap();
-    use std::io::Write;
-    fake_file.write_all(&[1u8]).unwrap(); // version
-    fake_file.write_all(&(u64::MAX / 2).to_be_bytes()).unwrap(); // expires
-    fake_file.write_all(&token).unwrap(); // delete_token
-    fake_file.write_all(&[1, 2, 3, 4]).unwrap(); // data
-    drop(fake_file);
-    
+    let path = dir.join(format!("{}.frag", pos));
+    let mut file = vec![FRAGMENT_VERSION];
+    file.extend_from_slice(&(now_secs() + 3600).to_be_bytes()); // expires
+    file.extend_from_slice(&Sha256::digest(token)); // token_hash
+    file.extend_from_slice(&[1, 2, 3, 4]); // data
+    fs::write(&path, file).unwrap();
+
     // 2. Confirm the file is on disk, but the store knows nothing about it.
     assert!(path.exists());
     assert_eq!(store.count(), 0);
 
-    
+    // 3. The token is still checked, and the right one removes the file.
+    assert!(store.delete(&pos, &[0u8; 32]).is_err());
+    assert!(path.exists(), "a wrong token must not remove the file");
+    store.delete(&pos, &token).unwrap();
+    assert!(!path.exists(), "the right token must remove the file");
+    assert_eq!(store.bytes(), 0);
+}
+
+fn fragment(expires_at: u64, len: usize) -> Fragment {
+    Fragment { version: FRAGMENT_VERSION, expires_at, token_hash: [0u8; 32], data: vec![1u8; len] }
+}
+
+#[test]
+fn expired_fragments_give_their_space_back() {
+    // Room for one of these fragments, not two.
+    let mut store = FragmentStore::open(scratch("expiry").join("fragments"), 1000).unwrap();
+    store.put(&hex::encode([1u8; 32]), &fragment(now_secs() - 10, 900)).unwrap();
+    assert!(store.bytes() > 900);
+
+    assert_eq!(store.purge_expired(), 1);
+    assert_eq!(store.bytes(), 0, "purged fragments must not count towards the limit");
+    store.put(&hex::encode([2u8; 32]), &fragment(now_secs() + 3600, 900)).expect("the space must be usable again");
+}
+
+#[test]
+fn deleting_a_damaged_fragment_gives_its_space_back() {
+    let dir = scratch("damaged").join("fragments");
+    let mut store = FragmentStore::open(dir.clone(), 1000).unwrap();
+    let pos = hex::encode([1u8; 32]);
+    let path = dir.join(format!("{}.frag", pos));
+
+    // Unreadable header, header cut short, and file gone altogether.
+    for damage in [Some(200usize), Some(30), None] {
+        store.put(&pos, &fragment(now_secs() + 3600, 900)).unwrap();
+        match damage {
+            Some(len) => fs::write(&path, vec![0xFFu8; len]).unwrap(),
+            None => fs::remove_file(&path).unwrap(),
+        }
+        store.delete(&pos, &[0u8; 32]).unwrap();
+        assert!(!path.exists());
+        assert_eq!((store.count(), store.bytes()), (0, 0), "damage: {:?}", damage);
+    }
+}
+
+/// Where `on` would dial to reach `peer`.
+fn address_of(on: &T, peer: &T) -> (String, u16) {
+    let key = peer.keys.public_key_hex();
+    let e = on.node.known_nodes().into_iter().find(|e| e.public_key == key).expect("peer should be known");
+    (e.ip, e.port)
+}
+
+#[test]
+fn an_advertised_address_is_what_other_nodes_use() {
+    let a = spawn("ada");
+    let b = spawn("adb");
+    let c = spawn("adc");
+    let through = |t: &T| format!("127.0.0.1:{}", t.node.port);
+
+    // b joins a. The dial-back that follows must not undo the advertised address.
+    b.node.set_advertised_addr(Some("node.example:9000".into())).unwrap();
+    b.node.join(&through(&a)).unwrap();
+    assert_eq!(address_of(&a, &b), ("node.example".to_string(), 9000));
+
+    // c joins b, so it learns the address from b's reply instead.
+    c.node.join(&through(&b)).unwrap();
+    assert_eq!(address_of(&c, &b), ("node.example".to_string(), 9000));
+
+    // Changes reach peers without a restart. No port means the node's own port.
+    b.node.set_advertised_addr(Some("other.example".into())).unwrap();
+    b.node.announce_to("127.0.0.1", a.node.port).unwrap();
+    assert_eq!(address_of(&a, &b), ("other.example".to_string(), b.node.port));
+
+    b.node.set_advertised_addr(None).unwrap();
+    b.node.announce_to("127.0.0.1", a.node.port).unwrap();
+    assert_eq!(address_of(&a, &b), ("127.0.0.1".to_string(), b.node.port));
+}
+
+#[test]
+fn an_advertised_address_is_validated_and_remembered() {
+    let keys = KeyPair::generate();
+    let dir = scratch("advertise");
+    {
+        let node = Node::start(keys.public_key_hex(), 0, dir.clone()).unwrap();
+        node.set_advertised_addr(Some("node.example:9000".into())).unwrap();
+        for bad in ["", ":9000", "node.example:port", "node.example:0", "node.example:99999", "::1"] {
+            assert!(node.set_advertised_addr(Some(bad.into())).is_err(), "should refuse '{}'", bad);
+        }
+        assert_eq!(node.advertised_addr().as_deref(), Some("node.example:9000"), "a refused address changes nothing");
+        node.shutdown();
+    }
+    let node = Node::start(keys.public_key_hex(), 0, dir).unwrap();
+    assert_eq!(node.advertised_addr().as_deref(), Some("node.example:9000"));
 }
 
 #[test]
