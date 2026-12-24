@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use sodiumoxide::crypto::box_::SecretKey;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{Read, Write};
@@ -10,8 +11,10 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
+use crate::crypto::keys::KeyPair;
 use crate::henzi::fragment::{is_valid_position, now_secs, Fragment, FRAGMENT_VERSION};
-use crate::network::nodes::{valid_key, Holder, NodeEntry, NodeTable};
+use crate::network::channel::Channel;
+use crate::network::nodes::{Holder, NodeEntry, NodeTable};
 use crate::network::protocol::{read_frame, write_frame, Message};
 
 pub const DEFAULT_PORT: u16 = 7777;
@@ -285,16 +288,16 @@ fn parse_advertised(addr: &str, default_port: u16) -> Result<(String, u16), Stri
     Ok((host, port))
 }
 
-/// Where to reach a peer: its advertised address if it gave a usable one,
-/// otherwise the address we actually saw.
-fn peer_address(advertised: Option<String>, seen_host: String, seen_port: u16) -> (String, u16) {
-    advertised
-        .and_then(|a| parse_advertised(&a, seen_port).ok())
-        .unwrap_or((seen_host, seen_port))
+/// Connects to a known node, which must prove it owns the key we know it by.
+///
+/// We use a throwaway key for our side. Proving who we are would tell the nodes
+/// that hold fragments which key stores or collects them.
+fn connect_to(e: &NodeEntry) -> Result<Channel, String> {
+    Channel::connect(dial(&e.ip, e.port, 3)?, &KeyPair::generate().secret, Some(&e.public_key))
 }
 
 pub struct Pool {
-    conns: HashMap<String, TcpStream>,
+    conns: HashMap<String, Channel>,
     dead: HashSet<String>,
 }
 
@@ -316,16 +319,16 @@ impl Pool {
         let mut last_err = "Request failed".to_string();
         for _ in 0..2 {
             if !self.conns.contains_key(&key) {
-                match dial(&e.ip, e.port, 3) {
-                    Ok(s) => { self.conns.insert(key.clone(), s); }
+                match connect_to(e) {
+                    Ok(c) => { self.conns.insert(key.clone(), c); }
                     Err(err) => {
                         self.dead.insert(key);
                         return Err(err);
                     }
                 }
             }
-            let stream = self.conns.get_mut(&key).unwrap();
-            match write_frame(stream, msg, body).and_then(|_| read_frame(stream)) {
+            let channel = self.conns.get_mut(&key).unwrap();
+            match write_frame(channel, msg, body).and_then(|_| read_frame(channel)) {
                 Ok(r) => return Ok(r),
                 Err(err) => {
                     self.conns.remove(&key);
@@ -345,21 +348,20 @@ pub struct Node {
     pub store: Mutex<FragmentStore>,
     pub table: Mutex<NodeTable>,
     pub started: u64,
+    secret: SecretKey,
     advertised_addr: Mutex<Option<String>>,
     shutdown: AtomicBool,
 }
 
 impl Node {
-    pub fn start(my_hex: String, port: u16, dir: PathBuf) -> Result<Arc<Node>, String> {
+    pub fn start(keys: &KeyPair, port: u16, dir: PathBuf) -> Result<Arc<Node>, String> {
         let settings = load_settings(&dir);
         let limit = settings.store_limit_bytes.unwrap_or(DEFAULT_MAX_STORE_BYTES);
-        Node::start_with_limit(my_hex, port, dir, limit)
+        Node::start_with_limit(keys, port, dir, limit)
     }
 
-    pub fn start_with_limit(my_hex: String, port: u16, dir: PathBuf, max_store_bytes: u64) -> Result<Arc<Node>, String> {
-        if !valid_key(&my_hex) {
-            return Err("Node key must be 64 hex characters".to_string());
-        }
+    pub fn start_with_limit(keys: &KeyPair, port: u16, dir: PathBuf, max_store_bytes: u64) -> Result<Arc<Node>, String> {
+        let my_hex = keys.public_key_hex();
         let listener = TcpListener::bind(("0.0.0.0", port)).map_err(|_| {
             format!("Port {} is already in use.", port)
         })?;
@@ -375,6 +377,7 @@ impl Node {
             store: Mutex::new(store),
             table: Mutex::new(table),
             started: now_secs(),
+            secret: keys.secret.clone(),
             advertised_addr: Mutex::new(settings.advertised_addr),
             shutdown: AtomicBool::new(false),
         });
@@ -453,34 +456,26 @@ impl Node {
     pub fn known_nodes(&self) -> Vec<NodeEntry> { self.table.lock().unwrap().entries() }
     pub fn ranked(&self, position: &str) -> Vec<Holder> { self.table.lock().unwrap().ranked(position) }
 
-    pub fn announce_to(&self, host: &str, port: u16) -> Result<(), String> {
-        let mut stream = dial(host, port, 3)?;
+    /// Introduces this node to the one at `host:port`. With `expected`, that node must
+    /// prove it owns that key.
+    pub fn announce_to(&self, host: &str, port: u16, expected: Option<&str>) -> Result<(), String> {
+        let mut channel = Channel::connect(dial(host, port, 3)?, &self.secret, expected)?;
+        let peer_key = channel.remote_key().to_string();
+        if peer_key == self.my_hex {
+            return Err("That address is this node itself".to_string());
+        }
         write_frame(
-            &mut stream, 
-            &Message::Announce { 
-                public_key: self.my_hex.clone(), 
-                port: self.port,
-                advertised_addr: self.advertised_addr(),
-            }, 
+            &mut channel,
+            &Message::Announce { port: self.port, advertised_addr: self.advertised_addr() },
             &[]
         )?;
-        let (reply, _) = read_frame(&mut stream)?;
+        let (reply, _) = read_frame(&mut channel)?;
         match reply {
-            Message::Welcome { public_key, peers, advertised_addr } => {
-                if public_key.to_lowercase() == self.my_hex {
-                    return Err("That address is this node itself".to_string());
+            Message::Welcome { peers, advertised_addr } => {
+                if !self.record_peer(&peer_key, advertised_addr, host.to_string(), port) {
+                    return Err("The node could not be added to the node list".to_string());
                 }
-                
-                if !self.verify_peer(host, port, &public_key) {
-                    return Err("Dial-back verification failed.".to_string());
-                }
-
-                let mut table = self.table.lock().unwrap();
-                let (peer_host, peer_port) = peer_address(advertised_addr, host.to_string(), port);
-                if !table.upsert_direct(NodeEntry::new(public_key, peer_host, peer_port)) {
-                    return Err("The node gave an invalid identity".to_string());
-                }
-                table.merge_wire_peers(peers, host);
+                self.table.lock().unwrap().merge_wire_peers(peers, host);
                 Ok(())
             }
             Message::Error { message } => Err(message),
@@ -488,31 +483,32 @@ impl Node {
         }
     }
 
-    fn verify_peer(&self, host: &str, port: u16, expected_key: &str) -> bool {
-        if let Ok(mut stream) = dial(host, port, 3) {
-            if write_frame(&mut stream, &Message::Announce { 
-                public_key: self.my_hex.clone(), 
-                port: self.port,
-                // The peer stores whatever the latest announce says, so repeat our address here.
-                advertised_addr: self.advertised_addr(),
-            }, &[]).is_ok() {
-                if let Ok((Message::Welcome { public_key, .. }, _)) = read_frame(&mut stream) {
-                    return public_key.to_lowercase() == expected_key.to_lowercase();
-                }
+    /// Remembers where to reach a peer that has just proven its key.
+    ///
+    /// Its own word about its address counts. Otherwise all we have is the address this
+    /// connection used, which may belong to somebody relaying it, so that never replaces
+    /// an address where the peer still answers.
+    fn record_peer(&self, key: &str, advertised: Option<String>, seen_host: String, seen_port: u16) -> bool {
+        let stated = advertised.and_then(|a| parse_advertised(&a, seen_port).ok());
+        let (host, port) = stated.unwrap_or_else(|| {
+            let known = self.table.lock().unwrap().get(key);
+            match known {
+                Some(e) if (e.ip != seen_host || e.port != seen_port) && connect_to(&e).is_ok() => (e.ip, e.port),
+                _ => (seen_host, seen_port),
             }
-        }
-        false
+        });
+        self.table.lock().unwrap().upsert_direct(NodeEntry::new(key.to_string(), host, port))
     }
 
     pub fn join(&self, bootstrap: &str) -> Result<usize, String> {
         let (host, port) = parse_addr(bootstrap)?;
-        self.announce_to(&host, port)?;
+        self.announce_to(&host, port, None)?;
         self.set_bootstrap(Some(bootstrap.trim().to_string()));
 
         let others: Vec<NodeEntry> = self.known_nodes().into_iter()
             .filter(|e| !(e.ip == host && e.port == port))
             .take(MAX_GOSSIP_PER_ROUND).collect();
-        for e in others { let _ = self.announce_to(&e.ip, e.port); }
+        for e in others { let _ = self.announce_to(&e.ip, e.port, Some(&e.public_key)); }
         self.save_table();
         Ok(self.known_nodes().len())
     }
@@ -520,31 +516,26 @@ impl Node {
     pub fn gossip_once(&self) {
         let entries: Vec<NodeEntry> = self.known_nodes().into_iter().take(MAX_GOSSIP_PER_ROUND).collect();
         for e in entries {
-            if self.announce_to(&e.ip, e.port).is_err() {
+            if self.announce_to(&e.ip, e.port, Some(&e.public_key)).is_err() {
                 self.table.lock().unwrap().mark_failed(&e.public_key);
             }
         }
     }
 
-    fn handle(&self, msg: Message, body: Vec<u8>, peer_ip: Option<IpAddr>) -> (Message, Vec<u8>) {
+    /// `peer_key` is the key the other side proved, which is a throwaway one for storage requests.
+    fn handle(&self, msg: Message, body: Vec<u8>, peer_ip: Option<IpAddr>, peer_key: &str) -> (Message, Vec<u8>) {
         let err = |m: &str| (Message::Error { message: m.to_string() }, Vec::new());
         match msg {
-            Message::Announce { public_key, port, advertised_addr } => {
+            Message::Announce { port, advertised_addr } => {
                 let ip = match peer_ip {
                     Some(ip) => ip.to_string(),
                     None => return err("Cannot determine your address"),
                 };
-                let key = public_key.to_lowercase();
-                let mut table = self.table.lock().unwrap();
-                
-                let (peer_host, peer_port) = peer_address(advertised_addr, ip, port);
-                
-                if !table.upsert_direct(NodeEntry::new(key.clone(), peer_host, peer_port)) {
+                if !self.record_peer(peer_key, advertised_addr, ip, port) {
                     return err("Invalid announce");
                 }
-                let peers = table.wire_entries(&key);
+                let peers = self.table.lock().unwrap().wire_entries(peer_key);
                 (Message::Welcome { 
-                    public_key: self.my_hex.clone(), 
                     peers,
                     advertised_addr: self.advertised_addr(),
                 }, Vec::new())
@@ -651,19 +642,24 @@ impl Node {
     }
 }
 
-fn handle_connection(node: Arc<Node>, mut stream: TcpStream) {
+fn handle_connection(node: Arc<Node>, stream: TcpStream) {
     stream.set_nodelay(true).ok();
     stream.set_read_timeout(Some(Duration::from_secs(300))).ok();
     stream.set_write_timeout(Some(Duration::from_secs(60))).ok();
     let peer_ip = stream.peer_addr().ok().map(|a| a.ip());
+    let mut channel = match Channel::accept(stream, &node.secret) {
+        Ok(c) => c,
+        Err(_) => return,
+    };
+    let peer_key = channel.remote_key().to_string();
 
     loop {
-        let (msg, body) = match read_frame(&mut stream) {
+        let (msg, body) = match read_frame(&mut channel) {
             Ok(v) => v,
             Err(_) => break,
         };
-        let (reply, reply_body) = node.handle(msg, body, peer_ip);
-        if write_frame(&mut stream, &reply, &reply_body).is_err() {
+        let (reply, reply_body) = node.handle(msg, body, peer_ip, &peer_key);
+        if write_frame(&mut channel, &reply, &reply_body).is_err() {
             break;
         }
     }

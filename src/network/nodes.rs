@@ -136,6 +136,10 @@ impl NodeTable {
         }
     }
 
+    pub fn get(&self, key: &str) -> Option<NodeEntry> {
+        self.nodes.get(key).cloned()
+    }
+
     pub fn mark_failed(&mut self, key: &str) {
         let remove = match self.nodes.get_mut(key) {
             Some(e) => {

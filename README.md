@@ -24,7 +24,7 @@ Compared to existing tools:
 * **vs. IPFS:** IPFS is public by default. Anyone with the hash can download the file. AMNY is private by default; only the shared secret can locate the fragments.
 
 ## Status: Proof of Concept
-AMNY is currently in active development. The core cryptographic protocol is fully implemented and passes 32 automated tests, including adversarial security reviews. 
+AMNY is currently in active development. The core cryptographic protocol is fully implemented and passes 38 automated tests, including adversarial security reviews. 
 
 **What works:**
 * X25519 key exchange (via libsodium)
@@ -32,7 +32,8 @@ AMNY is currently in active development. The core cryptographic protocol is full
 * AES-256-GCM fragment encryption
 * Peer-to-peer Kademlia-style fragment routing
 * Smart disk limits and junk-file cleanup
-* Dial-back verification and hostname support
+* Authenticated, encrypted connections between nodes (Noise XX): a node must prove it owns its key
+* Hostname support
 
 **What is in progress:**
 * Network reachability (NAT traversal, public entry points)
