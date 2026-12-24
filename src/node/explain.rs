@@ -1,0 +1,52 @@
+//! Says what may be wrong when a file does not turn up, so nobody has to guess.
+
+use crate::network::nodes::NodeEntry;
+
+fn short(key: &str) -> &str {
+    key.get(..12).unwrap_or(key)
+}
+
+/// A file is tied to both people's keys. With an outdated key on either side it is never
+/// found, and neither side can see why. An unknown key is the only hint there is.
+pub fn key_note(name: &str, key: &str, known: &[NodeEntry]) -> Option<String> {
+    if known.iter().any(|e| e.public_key.eq_ignore_ascii_case(key)) {
+        return None;
+    }
+    Some(format!(
+        "No node you know has the key you saved for {name} ({}...).\n\
+         That is normal while {name}'s node is offline. But if {name} set up AMNY again, their key changed.\n\
+         Ask them to type 'me', and if the key is different, save it with: add {name} <key>",
+        short(key)
+    ))
+}
+
+/// `unreachable` are the keys of nodes that did not answer, out of `known` nodes.
+pub fn offline_note(unreachable: &[String], known: usize) -> Option<String> {
+    if unreachable.is_empty() {
+        return None;
+    }
+    let keys: Vec<String> = unreachable.iter().map(|k| format!("{}...", short(k))).collect();
+    Some(format!(
+        "{} of {} other nodes did not answer: {}",
+        unreachable.len(),
+        known.max(unreachable.len()),
+        keys.join(", ")
+    ))
+}
+
+pub fn nothing_found(name: &str, key: &str, my_key: &str, known: &[NodeEntry], unreachable: &[String]) -> String {
+    let mut lines = vec![format!("Nothing from {name} yet.")];
+    if known.is_empty() && unreachable.is_empty() {
+        lines.push(
+            "This node knows no other nodes, so it only looked on this computer.\n\
+             Restart AMNY and join through a node that is running."
+                .to_string(),
+        );
+    }
+    if let Some(note) = offline_note(unreachable, known.len()) {
+        lines.push(format!("{note}\nA file may be waiting there. Try again when they are online."));
+    }
+    lines.extend(key_note(name, key, known));
+    lines.push(format!("{name} must also have your current key saved. It is:\n{my_key}"));
+    lines.join("\n\n")
+}

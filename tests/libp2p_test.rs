@@ -1,6 +1,7 @@
 //! Real nodes connected through libp2p, with a real relay, inside one process.
 
 use std::fs;
+use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -75,7 +76,7 @@ fn a_file_arrives_between_nodes_that_only_know_each_others_relayed_address() {
 
     a.node.shutdown();
     let got = receive_next(&b.node, &b.keys.secret, &a.keys.public_key_hex(), 1, &b.dir.join("received"), None, &mut noop)
-        .unwrap()
+        .unwrap().file()
         .expect("file should be waiting");
     assert_eq!(fs::read(got.saved_to).unwrap(), fs::read(src).unwrap());
 }
@@ -124,6 +125,26 @@ fn a_relay_that_is_down_does_not_hold_up_connections() {
     let started = std::time::Instant::now();
     a.node.announce_over_p2p(&b.node.p2p().unwrap().home.addresses(), Some(&b.keys.public_key_hex())).unwrap();
     assert!(started.elapsed() < Duration::from_secs(3), "took {:?}", started.elapsed());
+}
+
+#[test]
+fn a_dropped_connection_can_be_replaced_at_once() {
+    let a = P2p::start(&KeyPair::generate().secret, 0, None, |_| {}).unwrap();
+    let secret = KeyPair::generate().secret;
+    let start = || {
+        let streams = Mutex::new(Vec::new());
+        P2p::start(&secret, 0, None, move |s| streams.lock().unwrap().push(s)).unwrap()
+    };
+    let mut b = start();
+    // Asking again races with noticing the drop, so once would rarely show a problem.
+    for i in 0..40 {
+        let mut stream = a.away.open(&b.home.addresses()).unwrap_or_else(|e| panic!("connection {}: {}", i, e));
+        stream.write_all(b"hello").unwrap();
+        let next = start(); // the same node, at another port
+        b.stop();
+        while !matches!(stream.read(&mut [0; 8]), Ok(0) | Err(_)) {}
+        b = next;
+    }
 }
 
 #[test]

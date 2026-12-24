@@ -346,13 +346,16 @@ impl Endpoint {
             return Err("That address is this node itself".to_string());
         }
         runtime().block_on(async {
-            // The connection may close just as we ask for a stream, so try that twice.
             for _ in 0..2 {
                 self.connect(peer, addresses.clone()).await?;
+                let mut links = self.links.clone();
+                let link = links.borrow().get(&peer).copied();
                 let mut control = self.control.clone();
                 if let Ok(Ok(stream)) = timeout(DIAL_TIMEOUT, control.open_stream(peer, PROTOCOL)).await {
                     return Ok(P2pStream::new(peer, stream));
                 }
+                // The connection may just have dropped. Trying again makes sense once we know.
+                let _ = timeout(Duration::from_secs(1), links.wait_for(|l| l.get(&peer).copied() != link)).await;
             }
             Err("The node did not accept a stream through libp2p".to_string())
         })
@@ -362,9 +365,7 @@ impl Endpoint {
     async fn connect(&self, peer: PeerId, addresses: Vec<Multiaddr>) -> Result<(), String> {
         let failed = || "Could not connect through libp2p".to_string();
         let _ = timeout(DIAL_TIMEOUT, self.settled.clone().wait_for(|settled| *settled)).await;
-        let (noted_tx, noted) = oneshot::channel();
-        self.send(Command::Dial { peer, addresses, noted: noted_tx });
-        noted.await.map_err(|_| "libp2p has stopped".to_string())?;
+        self.dial(peer, addresses.clone()).await?;
 
         let mut links = self.links.clone();
         let deadline = tokio::time::Instant::now() + DIAL_TIMEOUT * 2;
@@ -375,13 +376,26 @@ impl Endpoint {
                 Some(Link::Relayed(since)) if since.elapsed() >= HOLE_PUNCH_TIME => return Ok(()),
                 Some(Link::Relayed(since)) => HOLE_PUNCH_TIME.saturating_sub(since.elapsed()),
                 Some(Link::Dialing | Link::Switching) => deadline.saturating_duration_since(tokio::time::Instant::now()),
-                Some(Link::Failed) | None => return Err(failed()),
+                Some(Link::Failed) => return Err(failed()),
+                None => Duration::ZERO,
             };
-            if patience.is_zero() {
+            if tokio::time::Instant::now() >= deadline {
                 return Err(failed());
             }
-            let _ = timeout(patience, links.changed()).await;
+            if link.is_none() {
+                // There was a connection when we asked, so none was made. It is gone now.
+                self.dial(peer, addresses.clone()).await?;
+            } else {
+                let _ = timeout(patience, links.changed()).await;
+            }
         }
+    }
+
+    /// Asks for a connection to `peer`, unless there is one. Its link says how that goes.
+    async fn dial(&self, peer: PeerId, addresses: Vec<Multiaddr>) -> Result<(), String> {
+        let (noted_tx, noted) = oneshot::channel();
+        self.send(Command::Dial { peer, addresses, noted: noted_tx });
+        noted.await.map_err(|_| "libp2p has stopped".to_string())
     }
 }
 
