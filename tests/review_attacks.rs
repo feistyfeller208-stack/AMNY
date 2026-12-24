@@ -9,6 +9,7 @@ use amny::crypto::keys::{KeyPair, SharedSecret};
 use amny::henzi::fragment::{derive_position, now_secs, derive_delete_token, FRAGMENT_VERSION};
 use amny::henzi::trace::HenziTrace;
 use amny::network::channel::Channel;
+use amny::network::nodes::NodeEntry;
 use amny::network::protocol::{read_frame, write_frame, Message, PeerWire};
 use amny::node::runtime::{dial, FragmentStore, Node};
 use amny::node::transfer::{receive_next, send_file, Received};
@@ -271,6 +272,23 @@ fn an_impostor_is_refused_and_receives_no_fragments() {
     // A few gossip rounds later the lie is gone.
     for _ in 0..3 { a.node.gossip_once(); }
     assert_eq!(port_of(&a, &victim), None);
+    assert!(impostor.log.lock().unwrap().is_empty(), "the impostor must not be sent anything at all");
+}
+
+#[test]
+fn an_impostor_in_the_place_of_a_node_we_use_receives_nothing() {
+    let a = spawn("ip");
+    let victim = KeyPair::generate().public_key_hex();
+    let impostor = spy();
+    a.node.table.lock().unwrap().upsert_direct(NodeEntry::new(victim, "127.0.0.1".into(), impostor.port));
+    assert_eq!(a.node.node_count(), 1);
+
+    let src = a.dir.join("f.bin");
+    fs::write(&src, vec![42u8; 60_000]).unwrap();
+    let report = send_file(&a.node, &a.keys.secret, &KeyPair::generate().public_key_hex(), &src, 1, &mut noop).unwrap();
+    assert_eq!(report.min_remote_replicas, 0);
+    for _ in 0..3 { a.node.gossip_once(); }
+    assert_eq!(a.node.node_count(), 0);
     assert!(impostor.log.lock().unwrap().is_empty(), "the impostor must not be sent anything at all");
 }
 

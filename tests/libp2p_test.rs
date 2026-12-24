@@ -201,6 +201,28 @@ fn storage_requests_do_not_come_from_the_nodes_own_libp2p_identity() {
 }
 
 #[test]
+fn checking_a_newcomer_does_not_show_it_who_stores_our_fragments() {
+    let a = spawn("na", None);
+    let keys = Arc::new(KeyPair::generate());
+    let key = keys.public_key_hex();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let (own, log) = (Arc::clone(&keys), Arc::clone(&seen));
+    let newcomer = P2p::start(&keys.secret, 0, None, move |stream| {
+        log.lock().unwrap().push(stream.peer());
+        let own = Arc::clone(&own);
+        thread::spawn(move || Channel::accept(stream, &own.secret).map(|_| ()));
+    }).unwrap();
+
+    let stream = newcomer.home.open(&a.node.p2p().unwrap().home.addresses()).unwrap();
+    let mut c = Channel::connect(stream, &keys.secret, None).unwrap();
+    write_frame(&mut c, &Message::Announce { port: 0, advertised_addr: None, p2p: newcomer.home.addresses() }, &[]).unwrap();
+    assert!(matches!(read_frame(&mut c), Ok((Message::Welcome { .. }, _))));
+
+    assert!(a.node.known_nodes().iter().any(|e| e.public_key == key && e.checked));
+    assert_eq!(*seen.lock().unwrap(), vec![a.node.p2p().unwrap().home.id()]);
+}
+
+#[test]
 fn the_relay_can_be_changed_while_running_and_is_remembered() {
     let relay = relay();
     let a = spawn("ca", None);
