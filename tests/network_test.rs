@@ -9,7 +9,7 @@ use amny::crypto::keys::{KeyPair, SharedSecret};
 use amny::henzi::fragment::{derive_position, now_secs, Fragment, FRAGMENT_VERSION};
 use amny::henzi::trace::{HenziTrace, CHUNK_SIZE};
 use amny::node::runtime::{FragmentStore, Node};
-use amny::node::transfer::{receive_next, sanitize_filename, send_file};
+use amny::node::transfer::{receive_next, sanitize_filename, send_file, Received};
 use sha2::{Digest, Sha256};
 
 struct T {
@@ -105,14 +105,14 @@ fn file_survives_the_sender_going_offline() {
 
     let out = b.dir.join("received");
     let got = receive_next(&b.node, &b.keys.secret, &a.keys.public_key_hex(), 1, &out, None, &mut noop)
-        .unwrap()
+        .unwrap().file()
         .expect("file should be waiting");
     assert_eq!(got.filename, "sample.bin");
     assert_eq!(got.bytes, 9 * 1024 * 1024);
     assert_eq!(fs::read(&got.saved_to).unwrap(), fs::read(&src).unwrap());
 
     // Holders were told to dissolve, so asking again finds nothing.
-    let again = receive_next(&b.node, &b.keys.secret, &a.keys.public_key_hex(), 1, &out, None, &mut noop).unwrap();
+    let again = receive_next(&b.node, &b.keys.secret, &a.keys.public_key_hex(), 1, &out, None, &mut noop).unwrap().file();
     assert!(again.is_none());
 }
 
@@ -128,8 +128,8 @@ fn a_stranger_gets_nothing() {
 
     // C knows every node, but not A and B's shared secret, so it cannot compute any position.
     let out = c.dir.join("received");
-    assert!(receive_next(&c.node, &c.keys.secret, &a.keys.public_key_hex(), 1, &out, None, &mut noop).unwrap().is_none());
-    assert!(receive_next(&c.node, &c.keys.secret, &b.keys.public_key_hex(), 1, &out, None, &mut noop).unwrap().is_none());
+    assert!(receive_next(&c.node, &c.keys.secret, &a.keys.public_key_hex(), 1, &out, None, &mut noop).unwrap().file().is_none());
+    assert!(receive_next(&c.node, &c.keys.secret, &b.keys.public_key_hex(), 1, &out, None, &mut noop).unwrap().file().is_none());
 }
 
 #[test]
@@ -150,7 +150,7 @@ fn several_files_arrive_in_order_without_being_told_anything() {
     let mut seq = 1;
     let mut names = Vec::new();
     while let Some(r) =
-        receive_next(&b.node, &b.keys.secret, &a.keys.public_key_hex(), seq, &out, None, &mut noop).unwrap()
+        receive_next(&b.node, &b.keys.secret, &a.keys.public_key_hex(), seq, &out, None, &mut noop).unwrap().file()
     {
         seq = r.sequence + 1;
         names.push(r.filename);
@@ -200,7 +200,7 @@ fn two_corrupted_fragments_out_of_five_are_survivable() {
 
     let out = b.dir.join("received");
     let r = receive_next(&b.node, &b.keys.secret, &a.keys.public_key_hex(), 1, &out, None, &mut noop)
-        .unwrap()
+        .unwrap().file()
         .expect("three good fragments are enough");
     assert_eq!(fs::read(&r.saved_to).unwrap(), fs::read(&src).unwrap());
 }
@@ -245,7 +245,7 @@ fn a_node_answering_with_another_positions_fragment_is_caught() {
     // Fragments 2, 3, 4 are intact, so the file still arrives, and it is the right file.
     let out = b.dir.join("received");
     let r = receive_next(&b.node, &b.keys.secret, &a.keys.public_key_hex(), 1, &out, None, &mut noop)
-        .unwrap()
+        .unwrap().file()
         .expect("fragments 2,3,4 are intact");
     assert_eq!(fs::read(&r.saved_to).unwrap(), fs::read(&src).unwrap());
 }
@@ -344,14 +344,14 @@ fn a_file_is_invisible_to_the_receiver_until_its_last_chunk_is_placed() {
         // Called after each chunk is placed. The receiver looks on every call except the last.
         if !m.contains("chunk 3/3") {
             let r = receive_next(&b.node, &b.keys.secret, &a.keys.public_key_hex(), 1, &out, None, &mut noop);
-            seen_early.push(matches!(r, Ok(None)));
+            seen_early.push(matches!(r, Ok(Received::Nothing { .. })));
         }
     };
     send_file(&a.node, &a.keys.secret, &b.keys.public_key_hex(), &src, 1, &mut watch).unwrap();
 
     assert_eq!(seen_early, vec![true, true], "half-sent file must look like nothing at all");
     let got = receive_next(&b.node, &b.keys.secret, &a.keys.public_key_hex(), 1, &out, None, &mut noop)
-        .unwrap()
+        .unwrap().file()
         .expect("complete once sent");
     assert_eq!(fs::read(&got.saved_to).unwrap(), fs::read(&src).unwrap());
 }
@@ -524,7 +524,7 @@ fn a_receiver_skips_a_node_serving_garbage_and_finds_the_real_fragment() {
     // The receiver must skip the corrupt copy from the first node and get the good copy from the next node.
     let out = b.dir.join("received");
     let r = receive_next(&b.node, &b.keys.secret, &a.keys.public_key_hex(), 1, &out, None, &mut noop)
-        .unwrap()
+        .unwrap().file()
         .expect("Receiver must fallback to the next node");
         
     assert_eq!(fs::read(&r.saved_to).unwrap(), fs::read(&src).unwrap());

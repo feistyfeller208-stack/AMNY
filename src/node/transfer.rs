@@ -12,6 +12,7 @@ use crate::henzi::trace::{
     HenziTrace, DEFAULT_TTL_SECS, CHUNK_SIZE, MAX_FILE_SIZE, THRESHOLD, TOTAL_SHARES,
 };
 use crate::network::nodes::Holder;
+use crate::node::explain::offline_note;
 use crate::node::runtime::{Node, Pool};
 
 pub const REPLICAS: usize = 3;
@@ -19,20 +20,41 @@ pub const MAX_PROBE_HOLDERS: usize = 6;
 pub const SEQUENCE_WINDOW: u64 = 10;
 
 #[derive(Serialize, Deserialize, Default, Clone, Copy)]
-pub struct Counter { pub sent: u64, pub received: u64 }
+pub struct Counter {
+    pub sent: u64,
+    pub received: u64,
+    #[serde(default)]
+    unfinished: Option<Unfinished>,
+}
+
+/// A send that has started and not been seen to end.
+#[derive(Serialize, Deserialize, Clone, Copy)]
+struct Unfinished { sequence: u64, chunks_started: u32 }
 
 #[derive(Serialize, Deserialize, Default)]
-pub struct Sequences { counters: HashMap<String, Counter> }
+pub struct Sequences {
+    /// Our key when these numbers were counted.
+    #[serde(default)]
+    owner: String,
+    counters: HashMap<String, Counter>,
+}
 
 impl Sequences {
-    pub fn load(path: &Path) -> Self {
-        fs::read_to_string(path).ok().and_then(|d| serde_json::from_str(&d).ok()).unwrap_or_default()
+    /// With a new key of our own, every contact starts counting from one again. So do we.
+    pub fn load(path: &Path, my_hex: &str) -> Self {
+        let saved: Sequences = fs::read_to_string(path).ok().and_then(|d| serde_json::from_str(&d).ok()).unwrap_or_default();
+        let ours = saved.owner.is_empty() || saved.owner == my_hex;
+        Sequences { owner: my_hex.to_string(), counters: if ours { saved.counters } else { HashMap::new() } }
     }
-    pub fn save(&self, path: &Path) {
-        if let Ok(d) = serde_json::to_string_pretty(self) { let _ = fs::write(path, d); }
+
+    /// Replaces the file in one step, so being killed halfway cannot damage it.
+    pub fn save(&self, path: &Path) -> Result<(), String> {
+        let failed = |e: String| format!("Cannot save {}: {}", path.display(), e);
+        let data = serde_json::to_string_pretty(self).map_err(|e| failed(e.to_string()))?;
+        let tmp = path.with_extension("tmp");
+        fs::write(&tmp, data).and_then(|_| fs::rename(&tmp, path)).map_err(|e| failed(e.to_string()))
     }
     pub fn get(&self, contact_hex: &str) -> Counter { self.counters.get(contact_hex).copied().unwrap_or_default() }
-    pub fn set_sent(&mut self, contact_hex: &str, n: u64) { self.counters.entry(contact_hex.to_string()).or_default().sent = n; }
     pub fn set_received(&mut self, contact_hex: &str, n: u64) { self.counters.entry(contact_hex.to_string()).or_default().received = n; }
 }
 
@@ -94,13 +116,83 @@ fn estimate_bytes_per_node(file_size: u64, known_others: usize) -> u64 {
     (TOTAL_SHARES as u64 * file_size * holders) / nodes
 }
 
+/// Tells every node that may hold a fragment of these chunks to delete it.
+fn remove_chunks(node: &Node, pool: &mut Pool, shared: &[u8], file_id: &str, chunks: impl Iterator<Item = u32>) {
+    for chunk_index in chunks {
+        for fragment_index in 0..TOTAL_SHARES {
+            let position = derive_position(shared, file_id, chunk_index, fragment_index);
+            let token = derive_delete_token(shared, &position);
+            for holder in node.ranked(&position).into_iter().take(MAX_PROBE_HOLDERS) {
+                let _ = node.delete_at(pool, &holder, &position, &token);
+            }
+        }
+    }
+}
+
+/// The first chunk goes last, so that nobody sees a file before all of it is there.
+fn sending_order(total_chunks: u32) -> impl Iterator<Item = u32> {
+    (1..total_chunks).chain(std::iter::once(0))
+}
+
+/// Sends a file under the next free number and keeps `sequences` up to date on disk.
+///
+/// A number is used up as soon as something may have been stored under it. If this
+/// program is killed, the next send gets a new number and first removes what was left.
+pub fn send_next(
+    node: &Node, our_secret: &SecretKey, contact_hex: &str, path: &Path,
+    sequences: &mut Sequences, sequences_path: &Path, progress: &mut dyn FnMut(&str),
+) -> Result<SendReport, String> {
+    let before = sequences.get(contact_hex);
+    if let Some(left) = before.unfinished {
+        progress("  removing what is left of an earlier send that was interrupted");
+        let shared = shared_with(contact_hex, our_secret)?;
+        let file_id = HenziTrace::derive_file_id(shared.as_bytes(), &node.my_hex, left.sequence);
+        remove_chunks(node, &mut Pool::new(), shared.as_bytes(), &file_id, 0..left.chunks_started.saturating_add(1));
+    }
+
+    let sequence = before.sent + 1;
+    let result = place_file(node, our_secret, contact_hex, path, sequence, progress, &mut |chunks_started| {
+        let counter = sequences.counters.entry(contact_hex.to_string()).or_default();
+        counter.sent = sequence;
+        counter.unfinished = Some(Unfinished { sequence, chunks_started });
+        sequences.save(sequences_path)
+    });
+
+    let counter = sequences.counters.entry(contact_hex.to_string()).or_default();
+    counter.unfinished = None;
+    if matches!(&result, Err(e) if e.nothing_left) {
+        counter.sent = before.sent;
+    }
+    let saved = sequences.save(sequences_path);
+    let report = result.map_err(|e| e.message)?;
+    saved.map(|_| report)
+}
+
+struct SendError {
+    message: String,
+    /// No node can still hold a part of the file, and nobody can have collected it.
+    nothing_left: bool,
+}
+
+impl From<String> for SendError {
+    fn from(message: String) -> Self { SendError { message, nothing_left: true } }
+}
+
 pub fn send_file(
     node: &Node, our_secret: &SecretKey, contact_hex: &str, path: &Path, sequence: u64, progress: &mut dyn FnMut(&str),
 ) -> Result<SendReport, String> {
-    if !path.is_file() { return Err(format!("File not found: {}", path.display())); }
+    place_file(node, our_secret, contact_hex, path, sequence, progress, &mut |_| Ok(())).map_err(|e| e.message)
+}
+
+/// `starting` hears how many chunks have been started, before each one is stored.
+fn place_file(
+    node: &Node, our_secret: &SecretKey, contact_hex: &str, path: &Path, sequence: u64,
+    progress: &mut dyn FnMut(&str), starting: &mut dyn FnMut(u32) -> Result<(), String>,
+) -> Result<SendReport, SendError> {
+    if !path.is_file() { return Err(format!("File not found: {}", path.display()).into()); }
     let size = fs::metadata(path).map_err(|e| format!("Cannot read file: {}", e))?.len();
-    if size == 0 { return Err("File is empty".to_string()); }
-    if size > MAX_FILE_SIZE { return Err("File exceeds the maximum allowed size".to_string()); }
+    if size == 0 { return Err("File is empty".to_string().into()); }
+    if size > MAX_FILE_SIZE { return Err("File exceeds the maximum allowed size".to_string().into()); }
 
     let needed = estimate_bytes_per_node(size, node.known_nodes().len());
     let free = node.store_free_bytes();
@@ -112,7 +204,7 @@ pub fn send_file(
              Options: send a smaller file, add more nodes so the load is shared, \
              free space by removing old fragments, or raise this node's limit by typing: limit <MB>",
             mb(needed), mb(free), mb(node.store_limit_bytes())
-        ));
+        ).into());
     }
 
     let shared = shared_with(contact_hex, our_secret)?;
@@ -128,14 +220,14 @@ pub fn send_file(
 
     let mut file = fs::File::open(path).map_err(|e| format!("Cannot open file: {}", e))?;
     let mut pool = Pool::new();
-    let mut placed: Vec<(String, [u8; 32])> = Vec::new();
+    let mut chunks_started = 0u32;
+    let mut first_chunk_fragments = 0u8;
     let mut fragments = 0usize;
     let mut min_replicas = usize::MAX;
     let mut min_remote = usize::MAX;
 
     let outcome: Result<(), String> = (|| {
-        let order: Vec<u32> = (1..total_chunks).chain(std::iter::once(0)).collect();
-        for (done, &chunk_index) in order.iter().enumerate() {
+        for (done, chunk_index) in sending_order(total_chunks).enumerate() {
             let offset = chunk_index as u64 * CHUNK_SIZE as u64;
             let expected = (size - offset).min(CHUNK_SIZE as u64) as usize;
             file.seek(SeekFrom::Start(offset)).map_err(|e| format!("Read error: {}", e))?;
@@ -148,6 +240,8 @@ pub fn send_file(
             )?;
             drop(buf);
 
+            starting(chunks_started + 1)?;
+            chunks_started += 1;
             for ef in encoded {
                 let raw_token = derive_delete_token(shared.as_bytes(), &ef.position);
                 let mut token_hash = [0u8; 32];
@@ -162,7 +256,7 @@ pub fn send_file(
                 let (total, remote) = place_fragment(node, &mut pool, &ef.position, &frag)
                     .map_err(|reason| format!("Could not store fragment {} of chunk {}: {}", ef.fragment_index, chunk_index + 1, reason))?;
                 
-                placed.push((ef.position, raw_token)); 
+                if chunk_index == 0 { first_chunk_fragments += 1; }
                 min_replicas = min_replicas.min(total);
                 min_remote = min_remote.min(remote);
                 fragments += 1;
@@ -173,12 +267,17 @@ pub fn send_file(
     })();
 
     if let Err(e) = outcome {
-        for (position, token) in &placed {
-            for holder in node.ranked(position).into_iter().take(MAX_PROBE_HOLDERS) {
-                let _ = node.delete_at(&mut pool, &holder, position, token);
-            }
-        }
-        return Err(format!("{}\nThe fragments already placed were removed.", e));
+        let started = sending_order(total_chunks).take(chunks_started as usize);
+        remove_chunks(node, &mut pool, shared.as_bytes(), &file_id, started);
+        let offline = pool.unreachable();
+        let outcome = match offline_note(&offline, node.known_nodes().len()) {
+            Some(note) => format!("{}. Fragments left there expire within 3 days.", note),
+            None => "The fragments already placed were removed.".to_string(),
+        };
+        return Err(SendError {
+            message: format!("{}\n{}", e, outcome),
+            nothing_left: offline.is_empty() && first_chunk_fragments < THRESHOLD,
+        });
     }
 
     Ok(SendReport {
@@ -188,6 +287,21 @@ pub fn send_file(
 
 pub struct ReceiveReport {
     pub saved_to: PathBuf, pub filename: String, pub bytes: u64, pub sequence: u64,
+}
+
+pub enum Received {
+    File(ReceiveReport),
+    /// Nothing was found, but these nodes did not answer, so they may hold something.
+    Nothing { unreachable: Vec<String> },
+}
+
+impl Received {
+    pub fn file(self) -> Option<ReceiveReport> {
+        match self {
+            Received::File(report) => Some(report),
+            Received::Nothing { .. } => None,
+        }
+    }
 }
 
 fn fetch_chunk(
@@ -235,14 +349,15 @@ fn fetch_and_decode(node: &Node, pool: &mut Pool, shared: &[u8], file_id: &str, 
     }
     let parts = fetch_chunk(node, pool, shared, file_id, chunk_index, TOTAL_SHARES as usize);
     if parts.len() < THRESHOLD as usize {
-        return Err(format!("Chunk {}: only {} of {} fragments reachable.", chunk_index + 1, parts.len(), THRESHOLD));
+        let note = offline_note(&pool.unreachable(), node.known_nodes().len()).map(|n| format!("\n{}", n)).unwrap_or_default();
+        return Err(format!("Chunk {}: only {} of {} fragments reachable.{}", chunk_index + 1, parts.len(), THRESHOLD, note));
     }
     HenziTrace::decode_chunk(&parts, shared, file_id).map(Some).map_err(|e| format!("Chunk {}: {}", chunk_index + 1, e))
 }
 
 pub fn receive_next(
     node: &Node, our_secret: &SecretKey, contact_hex: &str, start_sequence: u64, out_dir: &Path, name_override: Option<&str>, progress: &mut dyn FnMut(&str),
-) -> Result<Option<ReceiveReport>, String> {
+) -> Result<Received, String> {
     let shared = shared_with(contact_hex, our_secret)?;
     let mut pool = Pool::new();
 
@@ -297,17 +412,9 @@ pub fn receive_next(
         };
         fs::rename(&part_path, &final_path).map_err(|e| format!("Cannot save file: {}", e))?;
 
-        for chunk_index in 0..total {
-            for fragment_index in 0..TOTAL_SHARES {
-                let position = derive_position(shared.as_bytes(), &file_id, chunk_index, fragment_index);
-                let raw_token = derive_delete_token(shared.as_bytes(), &position); 
-                for holder in node.ranked(&position).into_iter().take(MAX_PROBE_HOLDERS) {
-                    let _ = node.delete_at(&mut pool, &holder, &position, &raw_token);
-                }
-            }
-        }
+        remove_chunks(node, &mut pool, shared.as_bytes(), &file_id, 0..total);
 
-        return Ok(Some(ReceiveReport { saved_to: final_path, filename: name, bytes, sequence }));
+        return Ok(Received::File(ReceiveReport { saved_to: final_path, filename: name, bytes, sequence }));
     }
-    Ok(None)
+    Ok(Received::Nothing { unreachable: pool.unreachable() })
 }

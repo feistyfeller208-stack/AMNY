@@ -75,7 +75,7 @@ fn a_file_arrives_between_nodes_that_only_know_each_others_relayed_address() {
 
     a.node.shutdown();
     let got = receive_next(&b.node, &b.keys.secret, &a.keys.public_key_hex(), 1, &b.dir.join("received"), None, &mut noop)
-        .unwrap()
+        .unwrap().file()
         .expect("file should be waiting");
     assert_eq!(fs::read(got.saved_to).unwrap(), fs::read(src).unwrap());
 }

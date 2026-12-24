@@ -8,8 +8,10 @@ use std::time::Duration;
 
 use amny::crypto::contacts::ContactBook;
 use amny::network::p2p::local_ip;
+use amny::node::disk::free_space;
+use amny::node::explain::{key_note, nothing_found, offline_note};
 use amny::node::runtime::{Node, DEFAULT_PORT};
-use amny::node::transfer::{receive_next, send_file, Sequences};
+use amny::node::transfer::{receive_next, send_next, Received, Sequences};
 
 // Hides the input (used for passwords)
 fn prompt_raw(label: &str) -> Result<String, String> {
@@ -154,7 +156,7 @@ fn run() -> Result<(), String> {
     }
 
     let mut contacts = ContactBook::load(contacts_path.to_str().ok_or("Bad path")?);
-    let mut sequences = Sequences::load(&sequences_path);
+    let mut sequences = Sequences::load(&sequences_path, &my_hex);
 
     println!("\nCommands:");
     println!("  me                          show your public key");
@@ -227,20 +229,21 @@ fn run() -> Result<(), String> {
                         continue;
                     }
                 };
-                let sequence = sequences.get(&contact.public_key_hex).sent + 1;
+                if let Some(note) = key_note(&contact.name, &contact.public_key_hex, &node.known_nodes()) {
+                    println!("Note: {}\n", note);
+                }
                 println!("Henzifying...");
                 let mut progress = |m: &str| println!("{}", m);
-                match send_file(
+                match send_next(
                     &node,
                     &keys.secret,
                     &contact.public_key_hex,
                     Path::new(parts[2]),
-                    sequence,
+                    &mut sequences,
+                    &sequences_path,
                     &mut progress,
                 ) {
                     Ok(r) => {
-                        sequences.set_sent(&contact.public_key_hex, sequence);
-                        sequences.save(&sequences_path);
                         println!(
                             "Sent {} bytes as {} fragments. Every fragment has at least {} copies.",
                             r.bytes, r.fragments, r.min_replicas
@@ -282,19 +285,21 @@ fn run() -> Result<(), String> {
                         name_override.as_deref(),
                         &mut progress,
                     ) {
-                        Ok(Some(r)) => {
+                        Ok(Received::File(r)) => {
                             sequences.set_received(&contact.public_key_hex, r.sequence);
-                            sequences.save(&sequences_path);
+                            if let Err(e) = sequences.save(&sequences_path) {
+                                println!("Warning: {}", e);
+                            }
                             println!("Saved {} ({} bytes) to {}", r.filename, r.bytes, r.saved_to.display());
                             name_override = None;
                             count += 1;
                         }
-                        Ok(None) => {
+                        Ok(Received::Nothing { unreachable }) => {
+                            let known = node.known_nodes();
                             if count == 0 {
-                                println!(
-                                    "Nothing from {} yet. Ask them to send, and check that nodes holding the fragments are online.",
-                                    contact.name
-                                );
+                                println!("{}", nothing_found(&contact.name, &contact.public_key_hex, &my_hex, &known, &unreachable));
+                            } else if let Some(note) = offline_note(&unreachable, known.len()) {
+                                println!("{}\nThere may be more files waiting there.", note);
                             }
                             break;
                         }
@@ -349,7 +354,7 @@ fn run() -> Result<(), String> {
                 ),
                 Some(Ok(mb)) if mb >= 64 => {
                     let requested_bytes = mb * 1024 * 1024;
-                    if let Some(free_bytes) = amny::node::runtime::get_free_disk_space(&node.dir) {
+                    if let Some(free_bytes) = free_space(&node.dir) {
                         // N3 Fix: Compare the NEW data against free space, not the total limit.
                         let additional_needed = requested_bytes.saturating_sub(node.store_limit_bytes());
                         let safe_max = (free_bytes as f64 * 0.9) as u64;

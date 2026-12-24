@@ -11,7 +11,7 @@ use amny::henzi::trace::HenziTrace;
 use amny::network::channel::Channel;
 use amny::network::protocol::{read_frame, write_frame, Message, PeerWire};
 use amny::node::runtime::{dial, FragmentStore, Node};
-use amny::node::transfer::{receive_next, send_file};
+use amny::node::transfer::{receive_next, send_file, Received};
 
 struct T {
     node: Arc<Node>,
@@ -125,7 +125,7 @@ fn junk_replacing_a_fragment_is_cleaned_up_by_receive() {
         }
         let out = b.dir.join("received");
         let r = receive_next(&b.node, &b.keys.secret, &a.keys.public_key_hex(), 1, &out, None, &mut noop);
-        assert!(matches!(r, Ok(Some(_))), "the file still arrives from the other four fragments");
+        assert!(matches!(r, Ok(Received::File(_))), "the file still arrives from the other four fragments");
         assert_eq!(count_files(&a) + count_files(&b), 0, "{}-byte junk was left behind", len);
     }
 }

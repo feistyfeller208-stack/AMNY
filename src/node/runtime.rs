@@ -302,6 +302,13 @@ impl Pool {
         Pool { conns: HashMap::new(), dead: HashSet::new() }
     }
 
+    /// The keys of the nodes that did not answer.
+    pub fn unreachable(&self) -> Vec<String> {
+        let mut keys: Vec<String> = self.dead.iter().cloned().collect();
+        keys.sort();
+        keys
+    }
+
     pub fn request(
         &mut self,
         node: &Node,
@@ -750,53 +757,4 @@ fn handle_connection(node: Arc<Node>, mut stream: impl Wire + 'static, peer_ip: 
             break;
         }
     }
-}
-
-#[cfg(windows)]
-pub fn get_free_disk_space(path: &std::path::Path) -> Option<u64> {
-    use std::os::windows::ffi::OsStrExt;
-    use std::ffi::OsStr;
-
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn GetDiskFreeSpaceExW(
-            lpDirectoryName: *const u16,
-            lpFreeBytesAvailableToCaller: *mut u64,
-            lpTotalNumberOfBytes: *mut u64,
-            lpTotalNumberOfFreeBytes: *mut u64,
-        ) -> i32;
-    }
-
-    let path_str = path.to_string_lossy();
-    let drive = if path_str.len() >= 2 && path_str.chars().nth(1) == Some(':') {
-        format!("{}\\", &path_str[..2])
-    } else {
-        "C:\\".to_string()
-    };
-
-    let wide: Vec<u16> = OsStr::new(&drive).encode_wide().chain(std::iter::once(0)).collect();
-    
-    let mut free_bytes = 0u64;
-    let mut total_bytes = 0u64;
-    let mut total_free_bytes = 0u64;
-
-    let result = unsafe {
-        GetDiskFreeSpaceExW(
-            wide.as_ptr(),
-            &mut free_bytes,
-            &mut total_bytes,
-            &mut total_free_bytes,
-        )
-    };
-
-    if result != 0 {
-        Some(free_bytes)
-    } else {
-        None
-    }
-}
-
-#[cfg(not(windows))]
-pub fn get_free_disk_space(_path: &std::path::Path) -> Option<u64> {
-    None
 }
