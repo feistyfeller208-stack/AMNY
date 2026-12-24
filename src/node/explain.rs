@@ -35,15 +35,16 @@ pub fn offline_note(unreachable: &[String], known: usize) -> Option<String> {
 }
 
 pub fn nothing_found(name: &str, key: &str, my_key: &str, known: &[NodeEntry], unreachable: &[String]) -> String {
+    let used = known.iter().filter(|e| e.checked).count();
     let mut lines = vec![format!("Nothing from {name} yet.")];
-    if known.is_empty() && unreachable.is_empty() {
+    if used == 0 && unreachable.is_empty() {
         lines.push(
-            "This node knows no other nodes, so it only looked on this computer.\n\
+            "This node knows no other nodes it can reach, so it only looked on this computer.\n\
              Restart AMNY and join through a node that is running."
                 .to_string(),
         );
     }
-    if let Some(note) = offline_note(unreachable, known.len()) {
+    if let Some(note) = offline_note(unreachable, used) {
         lines.push(format!("{note}\nA file may be waiting there. Try again when they are online."));
     }
     lines.extend(key_note(name, key, known));

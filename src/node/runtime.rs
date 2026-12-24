@@ -14,8 +14,8 @@ use std::time::Duration;
 use crate::crypto::keys::KeyPair;
 use crate::henzi::fragment::{is_valid_position, now_secs, Fragment, FRAGMENT_VERSION};
 use crate::network::channel::{Channel, Wire};
-use crate::network::nodes::{Holder, NodeEntry, NodeTable};
-use crate::network::p2p::{parse_relay, P2p};
+use crate::network::nodes::{network_of, Holder, NodeEntry, NodeTable};
+use crate::network::p2p::{parse_relay, Endpoint, P2p};
 use crate::network::protocol::{read_frame, write_frame, Message};
 
 pub const DEFAULT_PORT: u16 = 7777;
@@ -23,6 +23,9 @@ pub const DEFAULT_MAX_STORE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 const MAX_TTL_SECS: u64 = 30 * 24 * 60 * 60;
 const GOSSIP_INTERVAL_SECS: u64 = 15;
 const MAX_GOSSIP_PER_ROUND: usize = 16;
+/// How many nodes that announce themselves are tried at once. The others wait their turn.
+const MAX_CHECKS: usize = 32;
+const MAX_CHECKS_PER_NETWORK: usize = 4;
 /// The libp2p port is this much above the node's own, so it stays the same.
 const P2P_PORT_OFFSET: u16 = 10_000;
 const HEADER_SIZE: usize = 1 + 8 + 32; // version + expires_at + token_hash
@@ -355,6 +358,8 @@ pub struct Node {
     secret: SecretKey,
     advertised_addr: Mutex<Option<String>>,
     p2p: OnceLock<P2p>,
+    /// The networks of the nodes being tried right now.
+    checks: Mutex<Vec<String>>,
     shutdown: AtomicBool,
 }
 
@@ -385,6 +390,7 @@ impl Node {
             secret: keys.secret.clone(),
             advertised_addr: Mutex::new(settings.advertised_addr),
             p2p: OnceLock::new(),
+            checks: Mutex::new(Vec::new()),
             shutdown: AtomicBool::new(false),
         });
 
@@ -498,7 +504,10 @@ impl Node {
         Ok(())
     }
 
+    /// Every node we know of, including those we have only heard of.
     pub fn known_nodes(&self) -> Vec<NodeEntry> { self.table.lock().unwrap().entries() }
+    /// How many nodes we use.
+    pub fn node_count(&self) -> usize { self.table.lock().unwrap().count() }
     pub fn ranked(&self, position: &str) -> Vec<Holder> { self.table.lock().unwrap().ranked(position) }
 
     /// Connects to a known node to store or fetch fragments. It must prove it owns the
@@ -507,9 +516,22 @@ impl Node {
     /// We use throwaway identities for our side. Proving who we are would tell the nodes
     /// that hold fragments which key stores or collects them.
     fn connect_to(&self, e: &NodeEntry) -> Result<Channel, String> {
+        self.connect_from(|p2p| &p2p.away, e)
+    }
+
+    /// Connects to a node that has introduced itself, to see if it is where it says.
+    /// Returns where the connection really went.
+    ///
+    /// It knows who is asking. So this must not come from the identity that stores
+    /// fragments, or the node could tell from then on which fragments are ours.
+    fn reach(&self, e: &NodeEntry) -> Result<Option<IpAddr>, String> {
+        self.connect_from(|p2p| &p2p.home, e).map(|channel| channel.remote_ip())
+    }
+
+    fn connect_from(&self, endpoint: impl Fn(&P2p) -> &Endpoint, e: &NodeEntry) -> Result<Channel, String> {
         let secret = KeyPair::generate().secret;
         if let Some(p2p) = self.p2p().filter(|_| !e.p2p.is_empty()) {
-            let opened = p2p.away.open(&e.p2p).and_then(|s| Channel::connect(s, &secret, Some(&e.public_key)));
+            let opened = endpoint(p2p).open(&e.p2p).and_then(|s| Channel::connect(s, &secret, Some(&e.public_key)));
             if opened.is_ok() || !e.has_direct_address() { return opened; }
         }
         connect_directly(e, &secret)
@@ -555,7 +577,15 @@ impl Node {
                 let via_host = seen.as_ref().map(|(host, _)| host.clone()).unwrap_or_default();
                 let port = seen.as_ref().map(|(_, port)| *port).unwrap_or(0);
                 let p2p = if p2p.is_empty() { seen_p2p.to_vec() } else { p2p };
-                if !self.record_peer(&peer_key, advertised_addr, port, seen, p2p) {
+                let e = self.stated_entry(&peer_key, advertised_addr, port, seen.clone(), p2p);
+                let just_used = seen.is_some_and(|(host, port)| host == e.ip && port == e.port)
+                    || e.p2p.iter().any(|a| seen_p2p.contains(a));
+                let listed = if just_used {
+                    self.table.lock().unwrap().upsert_direct(e.reached_at(channel.remote_ip()))
+                } else {
+                    self.admit(e, channel.remote_ip())
+                };
+                if !listed {
                     return Err("The node could not be added to the node list".to_string());
                 }
                 self.table.lock().unwrap().merge_wire_peers(peers, &via_host);
@@ -566,13 +596,13 @@ impl Node {
         }
     }
 
-    /// Remembers where to reach a peer that has just proven its key.
+    /// Where to reach a peer that has just proven its key.
     ///
     /// Its own word about its addresses counts. Otherwise all we have is the address this
     /// connection used, which may belong to somebody relaying it, so that never replaces
     /// an address where the peer still answers. `port` completes an advertised address
     /// that has none.
-    fn record_peer(&self, key: &str, advertised: Option<String>, port: u16, seen: Option<(String, u16)>, p2p: Vec<String>) -> bool {
+    fn stated_entry(&self, key: &str, advertised: Option<String>, port: u16, seen: Option<(String, u16)>, p2p: Vec<String>) -> NodeEntry {
         let stated = advertised.and_then(|a| parse_advertised(&a, port).ok());
         let direct = stated.or_else(|| {
             let known = self.table.lock().unwrap().get(key).filter(|e| e.has_direct_address());
@@ -584,7 +614,43 @@ impl Node {
             }
         });
         let (host, port) = direct.unwrap_or_default();
-        self.table.lock().unwrap().upsert_direct(NodeEntry::new(key.to_string(), host, port).with_p2p(p2p))
+        NodeEntry::new(key.to_string(), host, port).with_p2p(p2p)
+    }
+
+    /// Lists a peer that has proven its key from `from`. Keys cost nothing, so it only
+    /// counts once we have reached it at the address it gave.
+    fn admit(&self, e: NodeEntry, from: Option<IpAddr>) -> bool {
+        let known = self.table.lock().unwrap().get(&e.public_key).filter(|k| k.same_addresses(&e));
+        // It works, or it did not a moment ago. Then the next gossip round tries it again.
+        if known.is_some_and(|k| if k.checked { k.failures == 0 } else { k.failures > 0 }) {
+            return true;
+        }
+        let may_try = self.begin_check(from);
+        let mut reached = None;
+        if may_try {
+            reached = self.reach(&e).ok();
+            self.end_check(from);
+        }
+
+        let mut table = self.table.lock().unwrap();
+        match reached {
+            Some(ip) => table.upsert_direct(e.reached_at(ip)),
+            None => table.upsert_unchecked(e, from, may_try),
+        }
+    }
+
+    fn begin_check(&self, from: Option<IpAddr>) -> bool {
+        let network = network_of(from);
+        let mut checks = self.checks.lock().unwrap();
+        let free = checks.len() < MAX_CHECKS && checks.iter().filter(|n| **n == network).count() < MAX_CHECKS_PER_NETWORK;
+        if free { checks.push(network); }
+        free
+    }
+
+    fn end_check(&self, from: Option<IpAddr>) {
+        let network = network_of(from);
+        let mut checks = self.checks.lock().unwrap();
+        if let Some(i) = checks.iter().position(|n| *n == network) { checks.swap_remove(i); }
     }
 
     /// `bootstrap` is `host:port`, or a libp2p address.
@@ -598,33 +664,46 @@ impl Node {
         };
         self.set_bootstrap(Some(bootstrap.to_string()));
 
-        let others: Vec<NodeEntry> = self.known_nodes().into_iter()
-            .filter(|e| e.public_key != joined)
-            .take(MAX_GOSSIP_PER_ROUND).collect();
-        for e in others { let _ = self.announce_to_known(&e); }
+        self.contact_next(Some(&joined));
         self.save_table();
-        Ok(self.known_nodes().len())
+        Ok(self.node_count())
     }
 
     pub fn gossip_once(&self) {
-        let entries: Vec<NodeEntry> = self.known_nodes().into_iter().take(MAX_GOSSIP_PER_ROUND).collect();
-        for e in entries {
-            if self.announce_to_known(&e).is_err() {
-                self.table.lock().unwrap().mark_failed(&e.public_key);
-            }
-        }
+        self.contact_next(None);
     }
 
-    /// `peer_ip` is unknown if the connection came through libp2p.
+    /// Announces us to the nodes whose turn it is, all at once, so that a few that do not
+    /// answer cannot hold up the rest.
+    fn contact_next(&self, except: Option<&str>) {
+        let mut entries = Vec::new();
+        for checked in [true, false] {
+            entries.extend(self.table.lock().unwrap().next_in_turn(checked, MAX_GOSSIP_PER_ROUND));
+        }
+        thread::scope(|threads| {
+            for e in entries.iter().filter(|e| Some(e.public_key.as_str()) != except) {
+                threads.spawn(|| {
+                    if self.announce_to_known(e).is_err() {
+                        self.table.lock().unwrap().mark_failed(&e.public_key);
+                    }
+                });
+            }
+        });
+    }
+
+    /// `peer_ip` is unknown if the connection came through libp2p. `from` is then where that
+    /// connection came from.
     /// `peer_key` is the key the other side proved, which is a throwaway one for storage requests.
-    fn handle(&self, msg: Message, body: Vec<u8>, peer_ip: Option<IpAddr>, peer_key: &str) -> (Message, Vec<u8>) {
+    fn handle(&self, msg: Message, body: Vec<u8>, peer_ip: Option<IpAddr>, from: Option<IpAddr>, peer_key: &str) -> (Message, Vec<u8>) {
         let err = |m: &str| (Message::Error { message: m.to_string() }, Vec::new());
         match msg {
             Message::Announce { port, advertised_addr, p2p } => {
                 let seen = peer_ip.map(|ip| (ip.to_string(), port));
-                if !self.record_peer(peer_key, advertised_addr, port, seen, p2p) {
+                let e = self.stated_entry(peer_key, advertised_addr, port, seen, p2p);
+                if !self.table.lock().unwrap().acceptable(&e) {
                     return err("Invalid announce");
                 }
+                self.admit(e, from); // even without room for it here, it is welcome to use the network
                 let peers = self.table.lock().unwrap().wire_entries(peer_key);
                 (Message::Welcome { 
                     peers,
@@ -746,13 +825,14 @@ fn handle_connection(node: Arc<Node>, mut stream: impl Wire + 'static, peer_ip: 
         Err(_) => return,
     };
     let peer_key = channel.remote_key().to_string();
+    let from = channel.remote_ip();
 
     loop {
         let (msg, body) = match read_frame(&mut channel) {
             Ok(v) => v,
             Err(_) => break,
         };
-        let (reply, reply_body) = node.handle(msg, body, peer_ip, &peer_key);
+        let (reply, reply_body) = node.handle(msg, body, peer_ip, from, &peer_key);
         if write_frame(&mut channel, &reply, &reply_body).is_err() {
             break;
         }
