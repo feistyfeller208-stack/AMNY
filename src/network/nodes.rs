@@ -4,17 +4,22 @@ use std::fs;
 use std::path::Path;
 
 use crate::henzi::fragment::{node_id, now_secs, position_bytes, xor_distance};
+use crate::network::p2p::valid_addresses;
 use crate::network::protocol::PeerWire;
 
 pub const MAX_NODES: usize = 256;
 const MAX_FAILURES: u32 = 3;
 const MAX_PEERS_PER_MESSAGE: usize = 64;
+const MAX_HOST_LEN: usize = 253;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NodeEntry {
     pub public_key: String,
     pub ip: String, // Changed from IpAddr to String to allow hostnames (e.g. ngrok.io)
     pub port: u16,
+    /// Where libp2p can reach it. A node may have only this, or only the address above.
+    #[serde(default)]
+    pub p2p: Vec<String>,
     pub last_seen: u64,
     #[serde(default)]
     pub failures: u32,
@@ -26,9 +31,20 @@ impl NodeEntry {
             public_key: public_key.to_lowercase(),
             ip,
             port,
+            p2p: Vec::new(),
             last_seen: now_secs(),
             failures: 0,
         }
+    }
+
+    pub fn with_p2p(mut self, addresses: Vec<String>) -> Self {
+        self.p2p = valid_addresses(addresses);
+        self
+    }
+
+    /// Whether there is an address for a plain TCP connection.
+    pub fn has_direct_address(&self) -> bool {
+        !self.ip.is_empty() && self.port != 0
     }
 }
 
@@ -93,8 +109,8 @@ impl NodeTable {
     fn acceptable(&self, e: &NodeEntry) -> bool {
         valid_key(&e.public_key)
             && e.public_key != self.my_key
-            && e.port != 0
-            && !e.ip.is_empty()
+            && (e.has_direct_address() || !e.p2p.is_empty())
+            && e.ip.len() <= MAX_HOST_LEN
             && (self.nodes.contains_key(&e.public_key) || self.nodes.len() < MAX_NODES)
     }
 
@@ -121,6 +137,7 @@ impl NodeTable {
     /// Merges a peer list received from `via_host`. 
     /// If a peer sends its IP as loopback (127.0.0.1) and the connection didn't come 
     /// from loopback, we replace it with the host that told us about it.
+    /// `via_host` is empty if we heard this over libp2p. Then such an IP is dropped.
     pub fn merge_wire_peers(&mut self, peers: Vec<PeerWire>, via_host: &str) {
         let via_loopback = via_host.eq_ignore_ascii_case("localhost") 
             || via_host == "127.0.0.1" 
@@ -132,7 +149,7 @@ impl NodeTable {
             } else {
                 p.ip
             };
-            self.learn(NodeEntry::new(p.public_key, ip_str, p.port));
+            self.learn(NodeEntry::new(p.public_key, ip_str, p.port).with_p2p(p.p2p));
         }
     }
 
@@ -168,6 +185,7 @@ impl NodeTable {
                 public_key: e.public_key.clone(),
                 ip: e.ip.clone(),
                 port: e.port,
+                p2p: e.p2p.clone(),
             })
             .collect()
     }
@@ -204,7 +222,7 @@ mod tests {
     #[test]
     fn loopback_peers_are_rewritten_to_the_host_that_told_us() {
         let mut t = NodeTable::new(&key(1));
-        let peers = vec![PeerWire { public_key: key(2), ip: "127.0.0.1".into(), port: 7778 }];
+        let peers = vec![PeerWire { public_key: key(2), ip: "127.0.0.1".into(), port: 7778, p2p: vec![] }];
         t.merge_wire_peers(peers, "192.168.100.66");
         let e = t.entries();
         assert_eq!(e.len(), 1);
@@ -215,7 +233,7 @@ mod tests {
     #[test]
     fn loopback_stays_loopback_when_told_by_a_loopback_host() {
         let mut t = NodeTable::new(&key(1));
-        let peers = vec![PeerWire { public_key: key(2), ip: "127.0.0.1".into(), port: 7778 }];
+        let peers = vec![PeerWire { public_key: key(2), ip: "127.0.0.1".into(), port: 7778, p2p: vec![] }];
         t.merge_wire_peers(peers, "127.0.0.1");
         assert_eq!(t.entries()[0].ip, "127.0.0.1");
     }
@@ -224,7 +242,7 @@ mod tests {
     fn gossip_cannot_overwrite_a_node_we_met_directly() {
         let mut t = NodeTable::new(&key(1));
         t.upsert_direct(NodeEntry::new(key(2), "10.0.0.5".into(), 7777));
-        let liar = vec![PeerWire { public_key: key(2), ip: "6.6.6.6".into(), port: 1 }];
+        let liar = vec![PeerWire { public_key: key(2), ip: "6.6.6.6".into(), port: 1, p2p: vec![] }];
         t.merge_wire_peers(liar, "10.0.0.9");
         assert_eq!(t.entries()[0].ip, "10.0.0.5");
     }

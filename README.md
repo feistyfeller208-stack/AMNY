@@ -24,7 +24,7 @@ Compared to existing tools:
 * **vs. IPFS:** IPFS is public by default. Anyone with the hash can download the file. AMNY is private by default; only the shared secret can locate the fragments.
 
 ## Status: Proof of Concept
-AMNY is currently in active development. The core cryptographic protocol is fully implemented and passes 38 automated tests, including adversarial security reviews. 
+AMNY is currently in active development. The core cryptographic protocol is fully implemented and passes 47 automated tests, including adversarial security reviews. 
 
 **What works:**
 * X25519 key exchange (via libsodium)
@@ -34,9 +34,10 @@ AMNY is currently in active development. The core cryptographic protocol is full
 * Smart disk limits and junk-file cleanup
 * Authenticated, encrypted connections between nodes (Noise XX): a node must prove it owns its key
 * Hostname support
+* Connections through home routers with libp2p: hole punching, or a relay where that fails. Plain TCP is the fallback
 
 **What is in progress:**
-* Network reachability (NAT traversal, public entry points)
+* Network reachability: NAT traversal has only been tested on simulated home networks so far, and there are no public relays or entry points yet
 * Performance optimization (parallelizing the Shamir math)
 * The ATS token economy (Layer 1)
 
@@ -48,4 +49,19 @@ AMNY is written in Rust.
 ```bash
 cargo build --release
 cargo run --release --bin node
+```
+Rust 1.88 or newer is needed.
+
+## Connecting Through Home Routers
+Nodes on the same network, or with an open port, need nothing extra. For nodes behind home routers, one person runs a relay on a machine with a public IP address and TCP port 4001 open:
+```bash
+cargo run --release --bin relay -- <public ip>
+```
+It prints an address. On every node, type `relay <address>` once. Each node then shows an address that others can join through from anywhere.
+
+Two nodes that meet through the relay try to connect directly to each other. If their routers do not allow that, the relay carries their traffic.
+
+* The relay cannot read what it carries, but it sees the IP addresses of its nodes, which of them connect to each other, when, and how much they send.
+* Anyone who has the relay's address can use it, and its bandwidth.
+* libp2p's stream support (`libp2p-stream`) is still an alpha release.
 

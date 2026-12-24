@@ -7,14 +7,15 @@ use std::io::{Read, Write};
 use std::net::{IpAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::Duration;
 
 use crate::crypto::keys::KeyPair;
 use crate::henzi::fragment::{is_valid_position, now_secs, Fragment, FRAGMENT_VERSION};
-use crate::network::channel::Channel;
+use crate::network::channel::{Channel, Wire};
 use crate::network::nodes::{Holder, NodeEntry, NodeTable};
+use crate::network::p2p::{parse_relay, P2p};
 use crate::network::protocol::{read_frame, write_frame, Message};
 
 pub const DEFAULT_PORT: u16 = 7777;
@@ -22,12 +23,15 @@ pub const DEFAULT_MAX_STORE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 const MAX_TTL_SECS: u64 = 30 * 24 * 60 * 60;
 const GOSSIP_INTERVAL_SECS: u64 = 15;
 const MAX_GOSSIP_PER_ROUND: usize = 16;
+/// The libp2p port is this much above the node's own, so it stays the same.
+const P2P_PORT_OFFSET: u16 = 10_000;
 const HEADER_SIZE: usize = 1 + 8 + 32; // version + expires_at + token_hash
 
 #[derive(Serialize, Deserialize, Default)]
 struct Settings {
     store_limit_bytes: Option<u64>,
     advertised_addr: Option<String>,
+    relay: Option<String>,
 }
 
 fn load_settings(dir: &std::path::Path) -> Settings {
@@ -288,14 +292,6 @@ fn parse_advertised(addr: &str, default_port: u16) -> Result<(String, u16), Stri
     Ok((host, port))
 }
 
-/// Connects to a known node, which must prove it owns the key we know it by.
-///
-/// We use a throwaway key for our side. Proving who we are would tell the nodes
-/// that hold fragments which key stores or collects them.
-fn connect_to(e: &NodeEntry) -> Result<Channel, String> {
-    Channel::connect(dial(&e.ip, e.port, 3)?, &KeyPair::generate().secret, Some(&e.public_key))
-}
-
 pub struct Pool {
     conns: HashMap<String, Channel>,
     dead: HashSet<String>,
@@ -308,18 +304,19 @@ impl Pool {
 
     pub fn request(
         &mut self,
+        node: &Node,
         e: &NodeEntry,
         msg: &Message,
         body: &[u8],
     ) -> Result<(Message, Vec<u8>), String> {
         let key = e.public_key.clone();
         if self.dead.contains(&key) {
-            return Err(format!("{}:{} is unreachable", e.ip, e.port));
+            return Err(format!("Node {}... is unreachable", &key[..12]));
         }
         let mut last_err = "Request failed".to_string();
         for _ in 0..2 {
             if !self.conns.contains_key(&key) {
-                match connect_to(e) {
+                match node.connect_to(e) {
                     Ok(c) => { self.conns.insert(key.clone(), c); }
                     Err(err) => {
                         self.dead.insert(key);
@@ -350,6 +347,7 @@ pub struct Node {
     pub started: u64,
     secret: SecretKey,
     advertised_addr: Mutex<Option<String>>,
+    p2p: OnceLock<P2p>,
     shutdown: AtomicBool,
 }
 
@@ -379,6 +377,7 @@ impl Node {
             started: now_secs(),
             secret: keys.secret.clone(),
             advertised_addr: Mutex::new(settings.advertised_addr),
+            p2p: OnceLock::new(),
             shutdown: AtomicBool::new(false),
         });
 
@@ -388,7 +387,11 @@ impl Node {
                 if accept.is_shut_down() { break; }
                 if let Ok(stream) = stream {
                     let n = Arc::clone(&accept);
-                    thread::spawn(move || handle_connection(n, stream));
+                    thread::spawn(move || {
+                        stream.set_nodelay(true).ok();
+                        let peer_ip = stream.peer_addr().ok().map(|a| a.ip());
+                        handle_connection(n, stream, peer_ip)
+                    });
                 }
             }
         });
@@ -402,7 +405,44 @@ impl Node {
     pub fn is_shut_down(&self) -> bool { self.shutdown.load(Ordering::SeqCst) }
     pub fn shutdown(&self) {
         self.shutdown.store(true, Ordering::SeqCst);
+        if let Some(p2p) = self.p2p() { p2p.stop(); }
         let _ = TcpStream::connect(("127.0.0.1", self.port));
+    }
+
+    /// Starts libp2p, which is then tried first for every connection. Plain TCP stays
+    /// available, both to reach nodes without libp2p and as a fallback.
+    pub fn enable_p2p(self: &Arc<Self>) -> Result<(), String> {
+        let relay = self.relay().map(|r| parse_relay(&r)).transpose()?;
+        let node = Arc::downgrade(self);
+        let p2p = P2p::start(&self.secret, self.port.checked_add(P2P_PORT_OFFSET).unwrap_or(0), relay, move |stream| {
+            if let Some(node) = node.upgrade() {
+                thread::spawn(move || handle_connection(node, stream, None));
+            }
+        })?;
+        self.p2p.set(p2p).map_err(|_| "libp2p is already running".to_string())
+    }
+
+    pub fn p2p(&self) -> Option<&P2p> { self.p2p.get() }
+
+    fn p2p_addresses(&self) -> Vec<String> {
+        self.p2p().map(|p| p.home.addresses()).unwrap_or_default()
+    }
+
+    pub fn relay(&self) -> Option<String> { load_settings(&self.dir).relay }
+
+    /// Sets the relay that makes this node reachable behind a router. Takes effect at once.
+    pub fn set_relay(&self, address: Option<String>) -> Result<(), String> {
+        let relay = address.map(|a| parse_relay(&a)).transpose()?;
+        let mut settings = load_settings(&self.dir);
+        settings.relay = relay.as_ref().map(|r| r.to_string());
+        self.save_settings(&settings)?;
+        if let Some(p2p) = self.p2p() { p2p.set_relay(relay); }
+        Ok(())
+    }
+
+    fn save_settings(&self, settings: &Settings) -> Result<(), String> {
+        let data = serde_json::to_string_pretty(settings).map_err(|e| e.to_string())?;
+        fs::write(self.dir.join("settings.json"), data).map_err(|e| format!("Failed to save settings: {}", e))
     }
 
     fn maintenance_loop(self: Arc<Self>) {
@@ -446,9 +486,7 @@ impl Node {
         }
         let mut settings = load_settings(&self.dir);
         settings.advertised_addr = addr.clone();
-        let data = serde_json::to_string_pretty(&settings).map_err(|e| e.to_string())?;
-        fs::write(self.dir.join("settings.json"), data)
-            .map_err(|e| format!("Failed to save settings: {}", e))?;
+        self.save_settings(&settings)?;
         *self.advertised_addr.lock().unwrap() = addr;
         Ok(())
     }
@@ -456,27 +494,65 @@ impl Node {
     pub fn known_nodes(&self) -> Vec<NodeEntry> { self.table.lock().unwrap().entries() }
     pub fn ranked(&self, position: &str) -> Vec<Holder> { self.table.lock().unwrap().ranked(position) }
 
+    /// Connects to a known node to store or fetch fragments. It must prove it owns the
+    /// key we know it by.
+    ///
+    /// We use throwaway identities for our side. Proving who we are would tell the nodes
+    /// that hold fragments which key stores or collects them.
+    fn connect_to(&self, e: &NodeEntry) -> Result<Channel, String> {
+        let secret = KeyPair::generate().secret;
+        if let Some(p2p) = self.p2p().filter(|_| !e.p2p.is_empty()) {
+            let opened = p2p.away.open(&e.p2p).and_then(|s| Channel::connect(s, &secret, Some(&e.public_key)));
+            if opened.is_ok() || !e.has_direct_address() { return opened; }
+        }
+        connect_directly(e, &secret)
+    }
+
     /// Introduces this node to the one at `host:port`. With `expected`, that node must
-    /// prove it owns that key.
-    pub fn announce_to(&self, host: &str, port: u16, expected: Option<&str>) -> Result<(), String> {
-        let mut channel = Channel::connect(dial(host, port, 3)?, &self.secret, expected)?;
+    /// prove it owns that key. Returns the key it proved.
+    pub fn announce_to(&self, host: &str, port: u16, expected: Option<&str>) -> Result<String, String> {
+        let channel = Channel::connect(dial(host, port, 3)?, &self.secret, expected)?;
+        self.announce(channel, Some((host.to_string(), port)), &[])
+    }
+
+    /// The same, at a libp2p address.
+    pub fn announce_over_p2p(&self, addresses: &[String], expected: Option<&str>) -> Result<String, String> {
+        let p2p = self.p2p().ok_or("libp2p is not running")?;
+        let channel = Channel::connect(p2p.home.open(addresses)?, &self.secret, expected)?;
+        self.announce(channel, None, addresses)
+    }
+
+    fn announce_to_known(&self, e: &NodeEntry) -> Result<String, String> {
+        let key = Some(e.public_key.as_str());
+        if self.p2p().is_some() && !e.p2p.is_empty() {
+            let announced = self.announce_over_p2p(&e.p2p, key);
+            if announced.is_ok() || !e.has_direct_address() { return announced; }
+        }
+        self.announce_to(&e.ip, e.port, key)
+    }
+
+    /// `seen` is the TCP address the connection was made to, or else `seen_p2p` the libp2p ones.
+    fn announce(&self, mut channel: Channel, seen: Option<(String, u16)>, seen_p2p: &[String]) -> Result<String, String> {
         let peer_key = channel.remote_key().to_string();
         if peer_key == self.my_hex {
             return Err("That address is this node itself".to_string());
         }
         write_frame(
             &mut channel,
-            &Message::Announce { port: self.port, advertised_addr: self.advertised_addr() },
+            &Message::Announce { port: self.port, advertised_addr: self.advertised_addr(), p2p: self.p2p_addresses() },
             &[]
         )?;
         let (reply, _) = read_frame(&mut channel)?;
         match reply {
-            Message::Welcome { peers, advertised_addr } => {
-                if !self.record_peer(&peer_key, advertised_addr, host.to_string(), port) {
+            Message::Welcome { peers, advertised_addr, p2p } => {
+                let via_host = seen.as_ref().map(|(host, _)| host.clone()).unwrap_or_default();
+                let port = seen.as_ref().map(|(_, port)| *port).unwrap_or(0);
+                let p2p = if p2p.is_empty() { seen_p2p.to_vec() } else { p2p };
+                if !self.record_peer(&peer_key, advertised_addr, port, seen, p2p) {
                     return Err("The node could not be added to the node list".to_string());
                 }
-                self.table.lock().unwrap().merge_wire_peers(peers, host);
-                Ok(())
+                self.table.lock().unwrap().merge_wire_peers(peers, &via_host);
+                Ok(peer_key)
             }
             Message::Error { message } => Err(message),
             _ => Err("Unexpected reply".to_string()),
@@ -485,30 +561,40 @@ impl Node {
 
     /// Remembers where to reach a peer that has just proven its key.
     ///
-    /// Its own word about its address counts. Otherwise all we have is the address this
+    /// Its own word about its addresses counts. Otherwise all we have is the address this
     /// connection used, which may belong to somebody relaying it, so that never replaces
-    /// an address where the peer still answers.
-    fn record_peer(&self, key: &str, advertised: Option<String>, seen_host: String, seen_port: u16) -> bool {
-        let stated = advertised.and_then(|a| parse_advertised(&a, seen_port).ok());
-        let (host, port) = stated.unwrap_or_else(|| {
-            let known = self.table.lock().unwrap().get(key);
-            match known {
-                Some(e) if (e.ip != seen_host || e.port != seen_port) && connect_to(&e).is_ok() => (e.ip, e.port),
-                _ => (seen_host, seen_port),
+    /// an address where the peer still answers. `port` completes an advertised address
+    /// that has none.
+    fn record_peer(&self, key: &str, advertised: Option<String>, port: u16, seen: Option<(String, u16)>, p2p: Vec<String>) -> bool {
+        let stated = advertised.and_then(|a| parse_advertised(&a, port).ok());
+        let direct = stated.or_else(|| {
+            let known = self.table.lock().unwrap().get(key).filter(|e| e.has_direct_address());
+            match (known, seen) {
+                (Some(e), Some(seen)) if (e.ip.as_str(), e.port) != (seen.0.as_str(), seen.1)
+                    && connect_directly(&e, &KeyPair::generate().secret).is_ok() => Some((e.ip, e.port)),
+                (Some(e), None) => Some((e.ip, e.port)),
+                (_, seen) => seen,
             }
         });
-        self.table.lock().unwrap().upsert_direct(NodeEntry::new(key.to_string(), host, port))
+        let (host, port) = direct.unwrap_or_default();
+        self.table.lock().unwrap().upsert_direct(NodeEntry::new(key.to_string(), host, port).with_p2p(p2p))
     }
 
+    /// `bootstrap` is `host:port`, or a libp2p address.
     pub fn join(&self, bootstrap: &str) -> Result<usize, String> {
-        let (host, port) = parse_addr(bootstrap)?;
-        self.announce_to(&host, port, None)?;
-        self.set_bootstrap(Some(bootstrap.trim().to_string()));
+        let bootstrap = bootstrap.trim();
+        let joined = if bootstrap.starts_with('/') {
+            self.announce_over_p2p(&[bootstrap.to_string()], None)?
+        } else {
+            let (host, port) = parse_addr(bootstrap)?;
+            self.announce_to(&host, port, None)?
+        };
+        self.set_bootstrap(Some(bootstrap.to_string()));
 
         let others: Vec<NodeEntry> = self.known_nodes().into_iter()
-            .filter(|e| !(e.ip == host && e.port == port))
+            .filter(|e| e.public_key != joined)
             .take(MAX_GOSSIP_PER_ROUND).collect();
-        for e in others { let _ = self.announce_to(&e.ip, e.port, Some(&e.public_key)); }
+        for e in others { let _ = self.announce_to_known(&e); }
         self.save_table();
         Ok(self.known_nodes().len())
     }
@@ -516,28 +602,27 @@ impl Node {
     pub fn gossip_once(&self) {
         let entries: Vec<NodeEntry> = self.known_nodes().into_iter().take(MAX_GOSSIP_PER_ROUND).collect();
         for e in entries {
-            if self.announce_to(&e.ip, e.port, Some(&e.public_key)).is_err() {
+            if self.announce_to_known(&e).is_err() {
                 self.table.lock().unwrap().mark_failed(&e.public_key);
             }
         }
     }
 
+    /// `peer_ip` is unknown if the connection came through libp2p.
     /// `peer_key` is the key the other side proved, which is a throwaway one for storage requests.
     fn handle(&self, msg: Message, body: Vec<u8>, peer_ip: Option<IpAddr>, peer_key: &str) -> (Message, Vec<u8>) {
         let err = |m: &str| (Message::Error { message: m.to_string() }, Vec::new());
         match msg {
-            Message::Announce { port, advertised_addr } => {
-                let ip = match peer_ip {
-                    Some(ip) => ip.to_string(),
-                    None => return err("Cannot determine your address"),
-                };
-                if !self.record_peer(peer_key, advertised_addr, ip, port) {
+            Message::Announce { port, advertised_addr, p2p } => {
+                let seen = peer_ip.map(|ip| (ip.to_string(), port));
+                if !self.record_peer(peer_key, advertised_addr, port, seen, p2p) {
                     return err("Invalid announce");
                 }
                 let peers = self.table.lock().unwrap().wire_entries(peer_key);
                 (Message::Welcome { 
                     peers,
                     advertised_addr: self.advertised_addr(),
+                    p2p: self.p2p_addresses(),
                 }, Vec::new())
             }
             Message::Put { position, version, expires_at, token_hash } => {
@@ -583,7 +668,7 @@ impl Node {
                     expires_at: frag.expires_at,
                     token_hash: frag.token_hash,
                 };
-                match pool.request(e, &msg, &frag.data)? {
+                match pool.request(self, e, &msg, &frag.data)? {
                     (Message::Ack, _) => Ok(()),
                     (Message::Error { message }, _) => Err(message),
                     _ => Err("Unexpected reply".to_string()),
@@ -597,7 +682,7 @@ impl Node {
             Holder::Local => Ok(self.store.lock().unwrap().get(position)),
             Holder::Remote(e) => {
                 let msg = Message::Get { position: position.to_string() };
-                match pool.request(e, &msg, &[])? {
+                match pool.request(self, e, &msg, &[])? {
                     (Message::Found { version, expires_at }, data) => {
                         Ok(Some(Fragment { version, expires_at, token_hash: [0u8; 32], data }))
                     }
@@ -613,7 +698,7 @@ impl Node {
         match holder {
             Holder::Local => self.store.lock().unwrap().delete(position, token),
             Holder::Remote(e) => {
-                match pool.request(e, &Message::Delete { position: position.to_string(), token: *token }, &[])? {
+                match pool.request(self, e, &Message::Delete { position: position.to_string(), token: *token }, &[])? {
                     (Message::Ack, _) => Ok(()),
                     (Message::Error { message }, _) => Err(message),
                     _ => Err("Unexpected reply".to_string()),
@@ -628,9 +713,7 @@ impl Node {
         self.store.lock().unwrap().set_max_bytes(bytes);
         let mut settings = load_settings(&self.dir);
         settings.store_limit_bytes = Some(bytes);
-        if let Ok(d) = serde_json::to_string_pretty(&settings) {
-            let _ = fs::write(self.dir.join("settings.json"), d);
-        }
+        let _ = self.save_settings(&settings);
     }
 
     pub fn store_limit_bytes(&self) -> u64 { self.store.lock().unwrap().max_bytes() }
@@ -642,11 +725,15 @@ impl Node {
     }
 }
 
-fn handle_connection(node: Arc<Node>, stream: TcpStream) {
-    stream.set_nodelay(true).ok();
-    stream.set_read_timeout(Some(Duration::from_secs(300))).ok();
-    stream.set_write_timeout(Some(Duration::from_secs(60))).ok();
-    let peer_ip = stream.peer_addr().ok().map(|a| a.ip());
+fn connect_directly(e: &NodeEntry, secret: &SecretKey) -> Result<Channel, String> {
+    if !e.has_direct_address() {
+        return Err("Could not connect through libp2p, and no other address is known".to_string());
+    }
+    Channel::connect(dial(&e.ip, e.port, 3)?, secret, Some(&e.public_key))
+}
+
+fn handle_connection(node: Arc<Node>, mut stream: impl Wire + 'static, peer_ip: Option<IpAddr>) {
+    stream.set_timeouts((Some(Duration::from_secs(300)), Some(Duration::from_secs(60))));
     let mut channel = match Channel::accept(stream, &node.secret) {
         Ok(c) => c,
         Err(_) => return,
