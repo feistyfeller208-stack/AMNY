@@ -354,21 +354,21 @@ fn run() -> Result<(), String> {
 
             "advertise" => match parts.get(1) {
                 None => {
-                    if let Some(addr) = &node.advertised_addr {
+                    if let Some(addr) = node.advertised_addr() {
                         println!("This node is advertising itself as: {}", addr);
                     } else {
                         println!("This node is not advertising an address.");
                     }
                     println!("Change it with: advertise <host:port>  (or 'advertise -' to clear)");
                 }
-                Some(&"-") => {
-                    node.set_advertised_addr(None);
-                    println!("Advertised address cleared.");
-                }
-                Some(&addr) => {
-                    node.set_advertised_addr(Some(addr.to_string()));
-                    println!("Advertised address set to: {}", addr);
-                }
+                Some(&"-") => match node.set_advertised_addr(None) {
+                    Ok(()) => println!("Advertised address cleared."),
+                    Err(e) => println!("Error: {}", e),
+                },
+                Some(&addr) => match node.set_advertised_addr(Some(addr.to_string())) {
+                    Ok(()) => println!("Advertised address set to: {}", addr),
+                    Err(e) => println!("Error: {}", e),
+                },
             },
 
             _ => println!("Unknown command."),
