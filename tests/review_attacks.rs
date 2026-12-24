@@ -200,7 +200,7 @@ fn spy() -> Spy {
                 let Ok(mut c) = Channel::accept(stream, &keys.secret) else { return };
                 while let Ok((msg, _)) = read_frame(&mut c) {
                     let reply = match msg {
-                        Message::Announce { .. } => Message::Welcome { peers: vec![], advertised_addr: None },
+                        Message::Announce { .. } => Message::Welcome { peers: vec![], advertised_addr: None, p2p: vec![] },
                         _ => Message::Ack,
                     };
                     seen.lock().unwrap().push((c.remote_key().to_string(), msg));
@@ -259,7 +259,7 @@ fn an_impostor_is_refused_and_receives_no_fragments() {
     let impostor = spy();
 
     // Somebody tells a that the victim lives at the impostor's address.
-    let lie = PeerWire { public_key: victim.clone(), ip: "127.0.0.1".into(), port: impostor.port };
+    let lie = PeerWire { public_key: victim.clone(), ip: "127.0.0.1".into(), port: impostor.port, p2p: vec![] };
     a.node.table.lock().unwrap().merge_wire_peers(vec![lie], "127.0.0.1");
     assert_eq!(port_of(&a, &victim), Some(impostor.port));
 
@@ -330,7 +330,7 @@ fn storage_requests_do_not_reveal_whose_they_are() {
 fn a_connection_without_a_handshake_is_dropped() {
     let a = spawn("nh");
     let mut s = dial("127.0.0.1", a.node.port, 3).unwrap();
-    write_frame(&mut s, &Message::Announce { port: 1, advertised_addr: None }, &[]).unwrap();
+    write_frame(&mut s, &Message::Announce { port: 1, advertised_addr: None, p2p: vec![] }, &[]).unwrap();
     assert!(read_frame(&mut s).is_err());
     assert!(a.node.known_nodes().is_empty());
 }

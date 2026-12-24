@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::io::{Read, Write};
 
-pub const MAX_HEADER: usize = 64 * 1024;
+pub const MAX_HEADER: usize = 128 * 1024;
 pub const MAX_BODY: usize = 8 * 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -9,6 +9,9 @@ pub struct PeerWire {
     pub public_key: String,
     pub ip: String,
     pub port: u16,
+    /// libp2p addresses, all leading to this node.
+    #[serde(default)]
+    pub p2p: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -18,10 +21,14 @@ pub enum Message {
     Announce { 
         port: u16,
         advertised_addr: Option<String>, 
+        #[serde(default)]
+        p2p: Vec<String>,
     },
     Welcome { 
         peers: Vec<PeerWire>,
         advertised_addr: Option<String>, 
+        #[serde(default)]
+        p2p: Vec<String>,
     },
     Put { 
         position: String, 

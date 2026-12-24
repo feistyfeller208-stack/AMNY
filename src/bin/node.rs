@@ -1,12 +1,13 @@
 use std::env;
 use std::fs;
 use std::io::Write;
-use std::net::UdpSocket;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::thread;
+use std::time::Duration;
 
 use amny::crypto::contacts::ContactBook;
+use amny::network::p2p::local_ip;
 use amny::node::runtime::{Node, DEFAULT_PORT};
 use amny::node::transfer::{receive_next, send_file, Sequences};
 
@@ -35,14 +36,23 @@ fn prompt(label: &str) -> Result<String, String> {
     Ok(cleaned.trim().to_string())
 }
 
-fn local_ip() -> Option<String> {
-    let sock = UdpSocket::bind("0.0.0.0:0").ok()?;
-    sock.connect("8.8.8.8:80").ok()?; // sends nothing, only picks a route
-    Some(sock.local_addr().ok()?.ip().to_string())
-}
-
 fn short(key: &str) -> &str {
     key.get(..12).unwrap_or(key)
+}
+
+fn show_relay(node: &Node) {
+    let Some(p2p) = node.p2p() else {
+        println!("libp2p is not running.");
+        return;
+    };
+    if node.relay().is_none() {
+        println!("No relay is set. Nodes on other networks may not be able to reach this one.");
+    } else if p2p.home.wait_for_relay(Duration::from_secs(8)) {
+        println!("Reachable through the relay. Other nodes can join through:");
+        println!("{}", p2p.home.relayed_address().unwrap_or_default());
+    } else {
+        println!("The relay is not answering. This node keeps trying.");
+    }
 }
 
 fn run() -> Result<(), String> {
@@ -98,14 +108,22 @@ fn run() -> Result<(), String> {
 
     let node = Node::start(&keys, port, dir.clone())?;
 
+    // libp2p is tried first for every connection. Without it, plain TCP still works.
+    if let Err(e) = node.enable_p2p() {
+        println!("libp2p is off: {}", e);
+    } else if node.relay().is_some() {
+        println!("Connecting to the relay...");
+        show_relay(&node);
+    }
+
     // Joining: one address of any running node is enough.
     let saved = node.saved_bootstrap();
     let bootstrap = match args.get(2) {
         Some(b) => b.clone(),
         None => {
             let label = match &saved {
-                Some(s) => format!("Join through (host:port) [{}] (Enter to keep, - for none): ", s),
-                None => "Join through (host:port), or Enter if this is the first node: ".to_string(),
+                Some(s) => format!("Join through (host:port or libp2p address) [{}] (Enter to keep, - for none): ", s),
+                None => "Join through (host:port or libp2p address), or Enter if this is the first node: ".to_string(),
             };
             let s = prompt(&label)?;
             if s.is_empty() {
@@ -131,6 +149,9 @@ fn run() -> Result<(), String> {
     if let Some(ip) = local_ip() {
         println!("Other nodes can join through: {}:{}", ip, node.port);
     }
+    if let Some(address) = node.p2p().and_then(|p| p.home.relayed_address()) {
+        println!("From anywhere, they can join through:\n{}", address);
+    }
 
     let mut contacts = ContactBook::load(contacts_path.to_str().ok_or("Bad path")?);
     let mut sequences = Sequences::load(&sequences_path);
@@ -142,6 +163,7 @@ fn run() -> Result<(), String> {
     println!("  send <contact> <file>       send a file");
     println!("  receive <contact> [name]    collect files a contact sent you");
     println!("  limit [MB]                  show or set how much this node stores");
+    println!("  relay [address]             show or set the relay that makes this node reachable");
     println!("  nodes | status | exit\n");
 
     loop {
@@ -290,11 +312,17 @@ fn run() -> Result<(), String> {
                     println!("No other nodes known. Fragments you send stay on this machine.");
                 }
                 for e in nodes {
+                    let direct = if e.has_direct_address() { format!("{}:{}", e.ip, e.port) } else { "no TCP address".to_string() };
+                    let libp2p = match node.p2p().and_then(|p| p.home.is_direct(&e.p2p)) {
+                        Some(true) => "  libp2p: direct",
+                        Some(false) => "  libp2p: through relay",
+                        None => "",
+                    };
                     println!(
-                        "  {}...  {}:{}{}",
+                        "  {}...  {}{}{}",
                         short(&e.public_key),
-                        e.ip,
-                        e.port,
+                        direct,
+                        libp2p,
                         if e.failures > 0 { "  (not responding)" } else { "" }
                     );
                 }
@@ -351,6 +379,17 @@ fn run() -> Result<(), String> {
                 node.shutdown();
                 break;
             }
+
+            "relay" => match parts.get(1) {
+                None => {
+                    show_relay(&node);
+                    println!("Change it with: relay <address>  (or 'relay -' to stop using one)");
+                }
+                Some(&address) => match node.set_relay(Some(address.to_string()).filter(|a| a != "-")) {
+                    Ok(()) => show_relay(&node),
+                    Err(e) => println!("Error: {}", e),
+                },
+            },
 
             "advertise" => match parts.get(1) {
                 None => {
