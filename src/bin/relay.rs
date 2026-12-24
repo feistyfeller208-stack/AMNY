@@ -3,7 +3,7 @@
 
 use std::fs;
 use std::io::Write;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr};
 use std::path::Path;
 
 use amny::network::p2p::{local_ip, start_relay, RELAY_BYTES_PER_CONNECTION};
@@ -29,12 +29,12 @@ fn load_or_create_identity(path: &Path) -> Result<Keypair, String> {
     Ok(keys)
 }
 
-fn public_ip(arg: Option<String>) -> Result<IpAddr, String> {
+fn public_ip(arg: Option<String>) -> Result<Ipv4Addr, String> {
     if let Some(ip) = arg {
-        return ip.parse().map_err(|_| format!("'{}' is not an IP address", ip));
+        return ip.parse().map_err(|_| format!("'{}' is not an IPv4 address, like 203.0.113.10", ip));
     }
     match local_ip() {
-        Some(IpAddr::V4(ip)) if !ip.is_private() && !ip.is_loopback() && !ip.is_link_local() => Ok(ip.into()),
+        Some(IpAddr::V4(ip)) if !ip.is_private() && !ip.is_loopback() && !ip.is_link_local() => Ok(ip),
         _ => Err("This machine does not know its public IP address.\nUsage: relay <public ip> [port]".to_string()),
     }
 }
@@ -47,7 +47,7 @@ fn run() -> Result<(), String> {
     };
     fs::create_dir_all("amny_data").map_err(|e| format!("Cannot create amny_data: {}", e))?;
     let keys = load_or_create_identity(Path::new("amny_data/relay.key"))?;
-    let address = start_relay(keys, ip, port, RELAY_BYTES_PER_CONNECTION)?;
+    let address = start_relay(keys, ip.into(), port, RELAY_BYTES_PER_CONNECTION)?;
 
     println!("AMNY relay running. TCP port {} must be open to the internet.\n", port);
     println!("On every node, type:\n  relay {}\n", address);
