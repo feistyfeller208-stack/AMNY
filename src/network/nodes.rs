@@ -287,6 +287,14 @@ impl NodeTable {
         }
     }
 
+    /// Uses no node until we have reached it again.
+    pub fn recheck_all(&mut self) {
+        for e in self.nodes.values_mut() {
+            e.checked = false;
+            e.failures = 0;
+        }
+    }
+
     /// Every node we know of, including those we have only heard of.
     pub fn entries(&self) -> Vec<NodeEntry> {
         let mut v: Vec<NodeEntry> = self.nodes.values().cloned().collect();

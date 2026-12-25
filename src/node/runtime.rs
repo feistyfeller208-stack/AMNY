@@ -7,15 +7,16 @@ use std::io::{Read, Write};
 use std::net::{IpAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::thread;
 use std::time::Duration;
 
 use crate::crypto::keys::KeyPair;
 use crate::henzi::fragment::{is_valid_position, now_secs, Fragment, FRAGMENT_VERSION};
-use crate::network::channel::{Channel, Wire};
+use crate::network::channel::{is_password_problem, Channel, Wire};
 use crate::network::nodes::{network_of, Holder, NodeEntry, NodeTable};
 use crate::network::p2p::{parse_relay, Endpoint, P2p};
+use crate::network::password::JoinPassword;
 use crate::network::protocol::{read_frame, write_frame, Message};
 
 pub const DEFAULT_PORT: u16 = 7777;
@@ -29,6 +30,7 @@ const MAX_CHECKS_PER_NETWORK: usize = 4;
 /// The libp2p port is this much above the node's own, so it stays the same.
 const P2P_PORT_OFFSET: u16 = 10_000;
 const HEADER_SIZE: usize = 1 + 8 + 32; // version + expires_at + token_hash
+const PASSWORD_FILE: &str = "join.password";
 
 #[derive(Serialize, Deserialize, Default)]
 struct Settings {
@@ -360,6 +362,10 @@ pub struct Node {
     p2p: OnceLock<P2p>,
     /// The networks of the nodes being tried right now.
     checks: Mutex<Vec<String>>,
+    /// None if everyone may join.
+    password: RwLock<Option<Arc<JoinPassword>>>,
+    /// The last node that turned out to be in another network, and what is wrong.
+    password_problem: Mutex<Option<(String, String)>>,
     shutdown: AtomicBool,
 }
 
@@ -381,6 +387,7 @@ impl Node {
         let store = FragmentStore::open(dir.join("fragments"), max_store_bytes)?;
         let table = NodeTable::load(&dir.join("nodes.json"), &my_hex);
         let settings = load_settings(&dir);
+        let password = JoinPassword::load(&dir.join(PASSWORD_FILE), &keys.secret)?;
 
         let node = Arc::new(Node {
             my_hex, port, dir,
@@ -391,6 +398,8 @@ impl Node {
             advertised_addr: Mutex::new(settings.advertised_addr),
             p2p: OnceLock::new(),
             checks: Mutex::new(Vec::new()),
+            password: RwLock::new(password.map(Arc::new)),
+            password_problem: Mutex::new(None),
             shutdown: AtomicBool::new(false),
         });
 
@@ -451,6 +460,38 @@ impl Node {
         self.save_settings(&settings)?;
         if let Some(p2p) = self.p2p() { p2p.set_relay(relay); }
         Ok(())
+    }
+
+    fn password(&self) -> Option<Arc<JoinPassword>> {
+        self.password.read().unwrap().clone()
+    }
+
+    pub fn join_password(&self) -> Option<String> {
+        self.password().as_deref().map(|p| p.text().to_string())
+    }
+
+    /// Sets the password a node needs to join us, or lets everyone in. Takes effect at
+    /// once, also for nodes that are connected now.
+    pub fn set_join_password(&self, password: Option<&str>) -> Result<(), String> {
+        let path = self.dir.join(PASSWORD_FILE);
+        let password = password.map(JoinPassword::new).transpose()?;
+        match &password {
+            Some(p) => p.save(&path, &self.secret)?,
+            None if path.exists() => fs::remove_file(&path).map_err(|e| format!("Cannot remove the join password: {}", e))?,
+            None => {}
+        }
+        *self.password.write().unwrap() = password.map(Arc::new);
+        *self.password_problem.lock().unwrap() = None;
+        // Whoever we used until now may not be in the same network any more.
+        self.table.lock().unwrap().recheck_all();
+        self.save_table();
+        Ok(())
+    }
+
+    /// A node we lost because of the join password, and what is wrong. That stays until we
+    /// reach it again, although the node itself is soon dropped from the list.
+    pub fn password_problem(&self) -> Option<(String, String)> {
+        self.password_problem.lock().unwrap().clone()
     }
 
     fn save_settings(&self, settings: &Settings) -> Result<(), String> {
@@ -531,33 +572,44 @@ impl Node {
     fn connect_from(&self, endpoint: impl Fn(&P2p) -> &Endpoint, e: &NodeEntry) -> Result<Channel, String> {
         let secret = KeyPair::generate().secret;
         if let Some(p2p) = self.p2p().filter(|_| !e.p2p.is_empty()) {
-            let opened = endpoint(p2p).open(&e.p2p).and_then(|s| Channel::connect(s, &secret, Some(&e.public_key)));
+            let opened = endpoint(p2p).open(&e.p2p)
+                .and_then(|s| Channel::connect(s, &secret, Some(&e.public_key), self.password().as_deref()));
             if opened.is_ok() || !e.has_direct_address() { return opened; }
         }
-        connect_directly(e, &secret)
+        self.connect_directly(e, &secret)
+    }
+
+    fn connect_directly(&self, e: &NodeEntry, secret: &SecretKey) -> Result<Channel, String> {
+        if !e.has_direct_address() {
+            return Err("Could not connect through libp2p, and no other address is known".to_string());
+        }
+        Channel::connect(dial(&e.ip, e.port, 3)?, secret, Some(&e.public_key), self.password().as_deref())
     }
 
     /// Introduces this node to the one at `host:port`. With `expected`, that node must
     /// prove it owns that key. Returns the key it proved.
     pub fn announce_to(&self, host: &str, port: u16, expected: Option<&str>) -> Result<String, String> {
-        let channel = Channel::connect(dial(host, port, 3)?, &self.secret, expected)?;
+        let channel = Channel::connect(dial(host, port, 3)?, &self.secret, expected, self.password().as_deref())?;
         self.announce(channel, Some((host.to_string(), port)), &[])
     }
 
     /// The same, at a libp2p address.
     pub fn announce_over_p2p(&self, addresses: &[String], expected: Option<&str>) -> Result<String, String> {
         let p2p = self.p2p().ok_or("libp2p is not running")?;
-        let channel = Channel::connect(p2p.home.open(addresses)?, &self.secret, expected)?;
+        let channel = Channel::connect(p2p.home.open(addresses)?, &self.secret, expected, self.password().as_deref())?;
         self.announce(channel, None, addresses)
     }
 
     fn announce_to_known(&self, e: &NodeEntry) -> Result<String, String> {
         let key = Some(e.public_key.as_str());
-        if self.p2p().is_some() && !e.p2p.is_empty() {
-            let announced = self.announce_over_p2p(&e.p2p, key);
-            if announced.is_ok() || !e.has_direct_address() { return announced; }
+        if self.p2p().is_none() || e.p2p.is_empty() {
+            return self.announce_to(&e.ip, e.port, key);
         }
-        self.announce_to(&e.ip, e.port, key)
+        match self.announce_over_p2p(&e.p2p, key) {
+            Err(first) if e.has_direct_address() => self.announce_to(&e.ip, e.port, key)
+                .map_err(|second| if is_password_problem(&first) { first } else { second }),
+            announced => announced,
+        }
     }
 
     /// `seen` is the TCP address the connection was made to, or else `seen_p2p` the libp2p ones.
@@ -608,7 +660,7 @@ impl Node {
             let known = self.table.lock().unwrap().get(key).filter(|e| e.has_direct_address());
             match (known, seen) {
                 (Some(e), Some(seen)) if (e.ip.as_str(), e.port) != (seen.0.as_str(), seen.1)
-                    && connect_directly(&e, &KeyPair::generate().secret).is_ok() => Some((e.ip, e.port)),
+                    && self.connect_directly(&e, &KeyPair::generate().secret).is_ok() => Some((e.ip, e.port)),
                 (Some(e), None) => Some((e.ip, e.port)),
                 (_, seen) => seen,
             }
@@ -683,8 +735,15 @@ impl Node {
         thread::scope(|threads| {
             for e in entries.iter().filter(|e| Some(e.public_key.as_str()) != except) {
                 threads.spawn(|| {
-                    if self.announce_to_known(e).is_err() {
+                    let announced = self.announce_to_known(e);
+                    if announced.is_err() {
                         self.table.lock().unwrap().mark_failed(&e.public_key);
+                    }
+                    let mut problem = self.password_problem.lock().unwrap();
+                    match announced {
+                        Ok(_) if problem.as_ref().is_some_and(|(key, _)| *key == e.public_key) => *problem = None,
+                        Err(error) if is_password_problem(&error) => *problem = Some((e.public_key.clone(), error)),
+                        _ => {}
                     }
                 });
             }
@@ -811,16 +870,10 @@ impl Node {
     }
 }
 
-fn connect_directly(e: &NodeEntry, secret: &SecretKey) -> Result<Channel, String> {
-    if !e.has_direct_address() {
-        return Err("Could not connect through libp2p, and no other address is known".to_string());
-    }
-    Channel::connect(dial(&e.ip, e.port, 3)?, secret, Some(&e.public_key))
-}
-
 fn handle_connection(node: Arc<Node>, mut stream: impl Wire + 'static, peer_ip: Option<IpAddr>) {
     stream.set_timeouts((Some(Duration::from_secs(300)), Some(Duration::from_secs(60))));
-    let mut channel = match Channel::accept(stream, &node.secret) {
+    let password = node.password();
+    let mut channel = match Channel::accept(stream, &node.secret, password.as_deref()) {
         Ok(c) => c,
         Err(_) => return,
     };
@@ -832,6 +885,8 @@ fn handle_connection(node: Arc<Node>, mut stream: impl Wire + 'static, peer_ip: 
             Ok(v) => v,
             Err(_) => break,
         };
+        // It got in under a password that no longer counts.
+        if password.as_ref().map(Arc::as_ptr) != node.password().as_ref().map(Arc::as_ptr) { break; }
         let (reply, reply_body) = node.handle(msg, body, peer_ip, from, &peer_key);
         if write_frame(&mut channel, &reply, &reply_body).is_err() {
             break;

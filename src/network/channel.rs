@@ -4,6 +4,11 @@
 //! already have. Once it completes, each side has proven that it holds the secret
 //! key behind the public key it showed. Everything after it is encrypted, so
 //! somebody relaying the bytes can drop them but not read, change or add any.
+//!
+//! In a network with a join password, the handshake also proves that both sides know it
+//! (Noise XXpsk3). It goes into the last message only. So whoever listens in, or connects
+//! to a node, learns nothing they could test guesses against. Only a node that we connect
+//! to ourselves could do that, which is why the password should not be a weak one.
 
 use sodiumoxide::crypto::box_::SecretKey;
 use snow::{Builder, HandshakeState, TransportState};
@@ -11,11 +16,25 @@ use std::io::{self, Read, Write};
 use std::net::{IpAddr, TcpStream};
 use std::time::Duration;
 
+use crate::network::password::JoinPassword;
+
 const NOISE_PATTERN: &str = "Noise_XX_25519_ChaChaPoly_SHA256";
+const NOISE_PATTERN_WITH_PASSWORD: &str = "Noise_XXpsk3_25519_ChaChaPoly_SHA256";
 const PROLOGUE: &[u8] = b"amny-node-v2";
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_SEGMENT: usize = 65535; // Noise's limit for one message
 const TAG_SIZE: usize = 16;
+/// Sent instead of a handshake message, only so that the other side can say what is wrong.
+const REFUSAL: &[u8] = b"amny: join password";
+
+pub const NEEDS_PASSWORD: &str = "That network needs a join password";
+pub const WRONG_PASSWORD: &str = "That network has a different join password";
+pub const HAS_NO_PASSWORD: &str = "That node does not use a join password, so it is not in your network";
+
+/// Whether a connection failed because the two sides are not in the same network.
+pub fn is_password_problem(error: &str) -> bool {
+    [NEEDS_PASSWORD, WRONG_PASSWORD, HAS_NO_PASSWORD].contains(&error)
+}
 
 /// Read and write timeouts.
 pub type Timeouts = (Option<Duration>, Option<Duration>);
@@ -50,29 +69,50 @@ pub struct Channel {
 
 impl Channel {
     /// Opens a channel on a connection we made. With `expected`, whoever answers must
-    /// prove that key, and is told nothing about us if they cannot.
-    pub fn connect(mut stream: impl Wire + 'static, secret: &SecretKey, expected: Option<&str>) -> Result<Channel, String> {
+    /// prove that key, and is told nothing about us if they cannot. With `password`, they
+    /// must prove that they know it.
+    pub fn connect(
+        mut stream: impl Wire + 'static, secret: &SecretKey, expected: Option<&str>, password: Option<&JoinPassword>,
+    ) -> Result<Channel, String> {
         let timeouts = begin_handshake(&mut stream);
-        let mut hs = builder(secret)?.build_initiator().map_err(failed)?;
+        let mut hs = builder(secret, password)?.build_initiator().map_err(failed)?;
         send(&mut stream, &mut hs)?;
-        receive(&mut stream, &mut hs)?;
+        let answer = read_segment(&mut stream).map_err(failed)?;
+        if answer == REFUSAL {
+            return Err(NEEDS_PASSWORD.to_string());
+        }
+        // A node without a password answers, but in a way that does not fit ours.
+        read_message(&mut hs, &answer).map_err(|e| if password.is_some() { HAS_NO_PASSWORD.to_string() } else { e })?;
         let remote_key = proven_key(&hs)?;
         if expected.is_some_and(|k| !k.eq_ignore_ascii_case(&remote_key)) {
             return Err("A different node answered at this address".to_string());
         }
         send(&mut stream, &mut hs)?;
-        Channel::finish(stream, hs, remote_key, timeouts)
+        let mut noise = hs.into_transport_mode().map_err(failed)?;
+        if password.is_some() {
+            // So far only we have proven that we know it.
+            let proof = read_segment(&mut stream).map_err(failed)?;
+            noise.read_message(&proof, &mut vec![0u8; proof.len()]).map_err(|_| WRONG_PASSWORD.to_string())?;
+        }
+        Ok(Channel::finish(stream, noise, remote_key, timeouts))
     }
 
-    /// Opens a channel on a connection somebody made to us.
-    pub fn accept(mut stream: impl Wire + 'static, secret: &SecretKey) -> Result<Channel, String> {
+    /// Opens a channel on a connection somebody made to us. With `password`, they must
+    /// prove that they know it.
+    pub fn accept(mut stream: impl Wire + 'static, secret: &SecretKey, password: Option<&JoinPassword>) -> Result<Channel, String> {
         let timeouts = begin_handshake(&mut stream);
-        let mut hs = builder(secret)?.build_responder().map_err(failed)?;
-        receive(&mut stream, &mut hs)?;
+        let mut hs = builder(secret, password)?.build_responder().map_err(failed)?;
+        receive(&mut stream, &mut hs, password)?;
         send(&mut stream, &mut hs)?;
-        receive(&mut stream, &mut hs)?;
+        receive(&mut stream, &mut hs, password)?;
         let remote_key = proven_key(&hs)?;
-        Channel::finish(stream, hs, remote_key, timeouts)
+        let mut noise = hs.into_transport_mode().map_err(failed)?;
+        if password.is_some() {
+            let mut proof = [0u8; TAG_SIZE];
+            noise.write_message(&[], &mut proof).map_err(failed)?;
+            write_segment(&mut stream, &proof).and_then(|_| stream.flush()).map_err(failed)?;
+        }
+        Ok(Channel::finish(stream, noise, remote_key, timeouts))
     }
 
     /// The public key the other side proved it owns, in lowercase hex.
@@ -84,10 +124,9 @@ impl Channel {
         self.stream.remote_ip()
     }
 
-    fn finish(mut stream: impl Wire + 'static, hs: HandshakeState, remote_key: String, timeouts: Timeouts) -> Result<Channel, String> {
+    fn finish(mut stream: impl Wire + 'static, noise: TransportState, remote_key: String, timeouts: Timeouts) -> Channel {
         stream.set_timeouts(timeouts);
-        let noise = hs.into_transport_mode().map_err(failed)?;
-        Ok(Channel { stream: Box::new(stream), noise, remote_key, incoming: Vec::new(), read_pos: 0, outgoing: Vec::new() })
+        Channel { stream: Box::new(stream), noise, remote_key, incoming: Vec::new(), read_pos: 0, outgoing: Vec::new() }
     }
 
     fn send_segment(&mut self) -> io::Result<()> {
@@ -144,12 +183,16 @@ fn failed<E>(_: E) -> String {
     "Handshake failed. The other side may not be an AMNY node, or runs an older version".to_string()
 }
 
-fn builder(secret: &SecretKey) -> Result<Builder<'_>, String> {
-    let params = NOISE_PATTERN.parse().map_err(failed)?;
-    Builder::new(params)
+fn builder<'a>(secret: &'a SecretKey, password: Option<&'a JoinPassword>) -> Result<Builder<'a>, String> {
+    let pattern = if password.is_some() { NOISE_PATTERN_WITH_PASSWORD } else { NOISE_PATTERN };
+    let builder = Builder::new(pattern.parse().map_err(failed)?)
         .prologue(PROLOGUE)
         .and_then(|b| b.local_private_key(&secret.0))
-        .map_err(failed)
+        .map_err(failed)?;
+    match password {
+        Some(p) => builder.psk(3, p.key()).map_err(failed),
+        None => Ok(builder),
+    }
 }
 
 fn proven_key(hs: &HandshakeState) -> Result<String, String> {
@@ -162,10 +205,17 @@ fn send(stream: &mut impl Wire, hs: &mut HandshakeState) -> Result<(), String> {
     write_segment(stream, &buf[..n]).and_then(|_| stream.flush()).map_err(failed)
 }
 
-fn receive(stream: &mut impl Wire, hs: &mut HandshakeState) -> Result<(), String> {
+fn receive(stream: &mut impl Wire, hs: &mut HandshakeState, password: Option<&JoinPassword>) -> Result<(), String> {
     let message = read_segment(stream).map_err(failed)?;
-    hs.read_message(&message, &mut vec![0u8; message.len()]).map_err(failed)?;
-    Ok(())
+    let read = read_message(hs, &message);
+    if read.is_err() && password.is_some() {
+        let _ = write_segment(stream, REFUSAL).and_then(|_| stream.flush());
+    }
+    read
+}
+
+fn read_message(hs: &mut HandshakeState, message: &[u8]) -> Result<(), String> {
+    hs.read_message(message, &mut vec![0u8; message.len()]).map(|_| ()).map_err(failed)
 }
 
 fn write_segment(stream: &mut (impl Write + ?Sized), data: &[u8]) -> io::Result<()> {

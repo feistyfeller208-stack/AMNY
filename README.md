@@ -24,7 +24,7 @@ Compared to existing tools:
 * **vs. IPFS:** IPFS is public by default. Anyone with the hash can download the file. AMNY is private by default; only the shared secret can locate the fragments.
 
 ## Status: Proof of Concept
-AMNY is currently in active development. The core cryptographic protocol is fully implemented and passes 73 automated tests, including adversarial security reviews. 
+AMNY is currently in active development. The core cryptographic protocol is fully implemented and passes 81 automated tests, including adversarial security reviews. 
 
 **What works:**
 * X25519 key exchange (via libsodium)
@@ -34,12 +34,13 @@ AMNY is currently in active development. The core cryptographic protocol is full
 * Smart disk limits and junk-file cleanup
 * Authenticated, encrypted connections between nodes (Noise XX): a node must prove it owns its key
 * Protection against flooding: a node only counts once it has been reached at its address, and one network cannot keep others off the list
+* Join passwords: only nodes that know it can connect to the nodes of your network
 * Hostname support
 * Connections through home routers with libp2p: hole punching, or a relay where that fails. Plain TCP is the fallback
 
 **What is in progress:**
 * Network reachability: NAT traversal has only been tested on simulated home networks so far, and there are no public relays or entry points yet
-* Protection against one person running many real nodes: they would be asked to store most fragments and could throw them away
+* Protection against one person running many real nodes in an open network: they would be asked to store most fragments and could throw them away. A join password keeps strangers out
 * Performance optimization (parallelizing the Shamir math)
 * The ATS token economy (Layer 1)
 
@@ -53,6 +54,17 @@ cargo build --release
 cargo run --release --bin node
 ```
 Rust 1.88 or newer is needed.
+
+## Keeping Strangers Out
+Without a join password, anyone who can reach one of your nodes can join. To allow only people you choose:
+1. On one node, type `password new`. It shows a new join password.
+2. Send that to the others in a safe way, such as an encrypted chat.
+3. Everyone types `password <the join password>` once. New nodes are asked for it when they join.
+
+* Until everyone has entered it, nodes with and without the password cannot reach each other, including any files still waiting there. So set it when no files are on their way.
+* Everyone who knows the password can join and pass it on. To shut someone out, create a new one and give it to everyone else.
+* You can choose your own password, but a created one is safer. If your node is tricked into connecting to an attacker, they can test guesses on their own computer.
+* The relay does not need the password. It still sees which nodes connect to each other, and strangers who know its address can use it.
 
 ## Connecting Through Home Routers
 Nodes on the same network, or with an open port, need nothing extra. For nodes behind home routers, one person runs a relay on a machine with a public IP address and TCP port 4001 open:
