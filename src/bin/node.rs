@@ -7,7 +7,9 @@ use std::thread;
 use std::time::Duration;
 
 use amny::crypto::contacts::ContactBook;
+use amny::network::channel::{HAS_NO_PASSWORD, NEEDS_PASSWORD, WRONG_PASSWORD};
 use amny::network::p2p::local_ip;
+use amny::network::password::JoinPassword;
 use amny::node::disk::free_space;
 use amny::node::explain::{key_note, nothing_found, offline_note};
 use amny::node::runtime::{Node, DEFAULT_PORT};
@@ -54,6 +56,82 @@ fn show_relay(node: &Node) {
         println!("{}", p2p.home.relayed_address().unwrap_or_default());
     } else {
         println!("The relay is not answering. This node keeps trying.");
+    }
+}
+
+const TELL_THE_OTHERS: &str = "Everyone in your network has to type once: password <the join password>";
+
+/// Joins a network, and asks for its join password if we do not have the right one.
+fn join(node: &Node, bootstrap: &str) -> Result<(), String> {
+    let before = node.join_password();
+    let mut result = node.join(bootstrap);
+    while matches!(&result, Err(e) if e == NEEDS_PASSWORD || e == WRONG_PASSWORD) {
+        println!("{}.", result.unwrap_err());
+        let password = prompt("Join password (Enter to skip): ")?;
+        if password.is_empty() {
+            // Go back to what we had rather than keep one that does not work.
+            if node.join_password() != before { node.set_join_password(before.as_deref())?; }
+            println!("Not joined. To try again, type: password <the join password>");
+            return Ok(());
+        }
+        result = match node.set_join_password(Some(&password)) {
+            Ok(()) => node.join(bootstrap),
+            Err(e) => {
+                println!("{}.", e);
+                Err(WRONG_PASSWORD.to_string())
+            }
+        };
+    }
+    match result {
+        Ok(n) => println!("Joined through {}. Known nodes: {}", bootstrap, n),
+        Err(e) => {
+            println!("Could not join through {}: {}", bootstrap, e);
+            if e == HAS_NO_PASSWORD { println!("{}", TELL_THE_OTHERS); }
+        }
+    }
+    Ok(())
+}
+
+fn show_password_problem(node: &Node) {
+    if let Some((key, problem)) = node.password_problem() {
+        println!("Note: node {}... could not be reached. {}.", short(&key), problem);
+        if problem == HAS_NO_PASSWORD { println!("{}", TELL_THE_OTHERS); }
+    }
+}
+
+/// `wanted` is what was typed after `password`.
+fn password_command(node: &Node, wanted: &str) -> Result<(), String> {
+    let current = node.join_password();
+    let password = match wanted {
+        "" => {
+            match &current {
+                Some(p) => println!("The join password of your network is: {}\nGive it only to people you want in it.", p),
+                None => println!("Your node has no join password, so anyone who can reach it can join."),
+            }
+            println!("Create one:    password new\nEnter one:     password <the join password>\nStop using it: password off");
+            return Ok(());
+        }
+        "off" => None,
+        "new" => {
+            if current.is_some() && prompt("This shuts out everyone until they enter the new one. Type yes to go on: ")? != "yes" {
+                println!("Nothing changed.");
+                return Ok(());
+            }
+            Some(JoinPassword::generate())
+        }
+        typed => Some(typed.to_string()),
+    };
+    node.set_join_password(password.as_deref())?;
+    match node.join_password() {
+        Some(p) => println!("The join password is now: {}\nNodes without it can no longer connect to this one.\n{}", p, TELL_THE_OTHERS),
+        None => println!("The join password is off. Anyone who can reach this node can join."),
+    }
+    match node.saved_bootstrap() {
+        Some(bootstrap) => join(node, &bootstrap),
+        None => {
+            node.gossip_once();
+            Ok(())
+        }
     }
 }
 
@@ -143,10 +221,7 @@ fn run() -> Result<(), String> {
         let n = Arc::clone(&node);
         thread::spawn(move || n.gossip_once()); // reconnect to nodes remembered from last time
     } else {
-        match node.join(&bootstrap) {
-            Ok(n) => println!("Joined through {}. Known nodes: {}", bootstrap, n),
-            Err(e) => println!("Could not join through {}: {}", bootstrap, e),
-        }
+        join(&node, &bootstrap)?;
     }
     if let Some(ip) = local_ip() {
         println!("Other nodes can join through: {}:{}", ip, node.port);
@@ -166,6 +241,7 @@ fn run() -> Result<(), String> {
     println!("  receive <contact> [name]    collect files a contact sent you");
     println!("  limit [MB]                  show or set how much this node stores");
     println!("  relay [address]             show or set the relay that makes this node reachable");
+    println!("  password [new|off|<text>]   show or set the password others need to join");
     println!("  nodes | status | exit\n");
 
     loop {
@@ -298,7 +374,8 @@ fn run() -> Result<(), String> {
                             let known = node.known_nodes();
                             if count == 0 {
                                 println!("{}", nothing_found(&contact.name, &contact.public_key_hex, &my_hex, &known, &unreachable));
-                            } else if let Some(note) = offline_note(&unreachable, known.len()) {
+                                show_password_problem(&node);
+                            } else if let Some(note) = offline_note(&unreachable, node.node_count()) {
                                 println!("{}\nThere may be more files waiting there.", note);
                             }
                             break;
@@ -328,8 +405,19 @@ fn run() -> Result<(), String> {
                         short(&e.public_key),
                         direct,
                         libp2p,
-                        if e.failures > 0 { "  (not responding)" } else { "" }
+                        match (e.checked, e.failures) {
+                            (false, _) => "  (not reached, so not used)",
+                            (true, 0) => "",
+                            (true, _) => "  (not responding)",
+                        }
                     );
+                }
+                show_password_problem(&node);
+            }
+
+            "password" => {
+                if let Err(e) = password_command(&node, input["password".len()..].trim()) {
+                    println!("Error: {}", e);
                 }
             }
 
@@ -344,6 +432,7 @@ fn run() -> Result<(), String> {
                     node.store_limit_bytes() / (1024 * 1024)
                 );
                 println!("Known     {} other nodes", nodes);
+                println!("Network   {}", if node.join_password().is_some() { "needs a join password" } else { "open to anyone" });
                 println!("Uptime    {}h {}m", up / 3600, (up % 3600) / 60);
             }
 

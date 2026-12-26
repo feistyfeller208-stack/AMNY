@@ -19,12 +19,12 @@ The file never travels. Only its mathematical shadow does.
 
 ## What Does AMNY Do Better?
 Compared to existing tools:
-* **vs. Signal / WhatsApp:** Hides the connection entirely, not just the content. Nodes cannot see who is talking.
+* **vs. Signal / WhatsApp:** Hides more than the content. The nodes storing your file cannot tell whose it is or who it is for.
 * **vs. Tor / I2P:** Designed specifically for large file transfers and storage, not just web browsing. It uses Shamir's math rather than onion routing.
 * **vs. IPFS:** IPFS is public by default. Anyone with the hash can download the file. AMNY is private by default; only the shared secret can locate the fragments.
 
 ## Status: Proof of Concept
-AMNY is currently in active development. The core cryptographic protocol is fully implemented and passes 57 automated tests, including adversarial security reviews. 
+AMNY is currently in active development. The core cryptographic protocol is fully implemented and passes 81 automated tests, including adversarial security reviews. 
 
 **What works:**
 * X25519 key exchange (via libsodium)
@@ -32,17 +32,22 @@ AMNY is currently in active development. The core cryptographic protocol is full
 * AES-256-GCM fragment encryption
 * Peer-to-peer Kademlia-style fragment routing
 * Smart disk limits and junk-file cleanup
-* Authenticated, encrypted connections between nodes (Noise XX): a node must prove it owns its key
-* Hostname support
-* Connections through home routers with libp2p: hole punching, or a relay where that fails. Plain TCP is the fallback
+* Dial-back verification and hostname support
+* Authenticated, encrypted connections between nodes (Noise XX)
+* Connections through home routers (libp2p hole punching, with a relay as backup)
+* Join passwords to keep strangers out of your network
+* Flood protection (made-up nodes cannot crowd out real ones)
+* Recovery from dropped connections and interrupted sends
 
 **What is in progress:**
-* Network reachability: NAT traversal has only been tested on simulated home networks so far, and there are no public relays or entry points yet
+* Network reachability (public relays and entry points)
+* Testing between real homes (only simulated home networks so far)
+* Protection against one person running many real nodes in an open network
 * Performance optimization (parallelizing the Shamir math)
 * The ATS token economy (Layer 1)
 
 # Disclaimer
-* This is still a prototype. It has not yet undergone a professional third-party cryptographic audit. Do not use it for       life-       critical security yet. We are looking for Rust developers and cryptographers to help review and harden the      codebase.
+* This is still a prototype. It has not yet undergone a professional third-party cryptographic audit. Do not use it for life-critical security yet. We are looking for Rust developers and cryptographers to help review and harden the codebase.
 
 ## How to Build
 AMNY is written in Rust.
@@ -52,6 +57,16 @@ cargo run --release --bin node
 ```
 Rust 1.88 or newer is needed.
 
+## Keeping Strangers Out
+By default, anyone who can reach your node can join. With a join password, only people you choose can:
+1. On one node, type `password new`. It creates a password and shows it.
+2. Send it to the others in a safe way, like an encrypted chat.
+3. Everyone types `password <the join password>` once. New nodes are asked for it when they join.
+
+* Nodes with and without the password cannot reach each other. Set it when no files are on their way.
+* Anyone who knows the password can join and pass it on. To shut someone out, create a new one and give it to everyone else.
+* Use a created password. One you make up yourself is easier to guess.
+
 ## Connecting Through Home Routers
 Nodes on the same network, or with an open port, need nothing extra. For nodes behind home routers, one person runs a relay on a machine with a public IP address and TCP port 4001 open:
 ```bash
@@ -59,9 +74,8 @@ cargo run --release --bin relay -- <public ip>
 ```
 It prints an address. On every node, type `relay <address>` once. Each node then shows an address that others can join through from anywhere.
 
-Two nodes that meet through the relay try to connect directly to each other. If their routers do not allow that, the relay carries their traffic.
+Nodes connect directly if their routers allow it. If not, the relay carries the traffic.
 
-* The relay cannot read what it carries, but it sees the IP addresses of its nodes, which of them connect to each other, when, and how much they send.
-* Anyone who has the relay's address can use it, and its bandwidth.
+* The relay cannot read what it carries. It does see the IP addresses of its nodes, who connects to whom, when, and how much they send.
+* The relay has no password. Anyone who has its address can use it, and its bandwidth.
 * libp2p's stream support (`libp2p-stream`) is still an alpha release.
-
