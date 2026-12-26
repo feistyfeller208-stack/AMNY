@@ -14,6 +14,7 @@
 
 use futures::StreamExt;
 use libp2p::core::transport::ListenerId;
+use libp2p::core::ConnectedPoint;
 use libp2p::identity::Keypair;
 use libp2p::multiaddr::Protocol;
 use libp2p::swarm::dial_opts::{DialOpts, PeerCondition};
@@ -27,13 +28,15 @@ use std::net::{IpAddr, Ipv4Addr, UdpSocket};
 use std::num::NonZeroU32;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::runtime::Runtime;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::timeout;
 use tokio_util::compat::{Compat, FuturesAsyncReadCompatExt};
+use tokio_util::sync::CancellationToken;
 
-use crate::network::channel::{Timeouts, Wire};
+use crate::network::channel::{Ends, Stop, Timeouts, Wire, WriteEnd};
+use crate::network::nodes::Origin;
 
 const PROTOCOL: StreamProtocol = StreamProtocol::new("/amny/2");
 const DIAL_TIMEOUT: Duration = Duration::from_secs(5);
@@ -97,6 +100,15 @@ pub fn valid_addresses(addresses: Vec<String>) -> Vec<String> {
         .collect()
 }
 
+/// The machine that is connected to first for this address.
+pub fn first_ip(address: &str) -> Option<IpAddr> {
+    match address.parse::<Multiaddr>().ok()?.iter().next()? {
+        Protocol::Ip4(ip) => Some(ip.into()),
+        Protocol::Ip6(ip) => Some(ip.into()),
+        _ => None,
+    }
+}
+
 /// Checks a relay's address: `/ip4/<ip>/tcp/<port>/p2p/<id>`, as printed by the relay.
 pub fn parse_relay(address: &str) -> Result<Multiaddr, String> {
     let bad = || "That is not a relay address. Paste the whole line the relay printed, starting with /ip4/".to_string();
@@ -111,14 +123,18 @@ pub fn parse_relay(address: &str) -> Result<Multiaddr, String> {
 /// A libp2p stream that reads and writes like a TCP connection.
 pub struct P2pStream {
     peer: PeerId,
+    origin: Origin,
     inner: Compat<libp2p::Stream>,
     timeouts: Timeouts,
+    stop: CancellationToken,
 }
 
 impl P2pStream {
-    fn new(peer: PeerId, stream: libp2p::Stream) -> Self {
+    fn new(peer: PeerId, link: Option<Link>, stream: libp2p::Stream) -> Self {
         let limit = Some(Duration::from_secs(60));
-        P2pStream { peer, inner: stream.compat(), timeouts: (limit, limit) }
+        let direct = matches!(link, Some(Link::Direct(_)));
+        let origin = Origin { ip: link.and_then(Link::ip), relayed: (!direct).then(|| peer.to_string()) };
+        P2pStream { peer, origin, inner: stream.compat(), timeouts: (limit, limit), stop: CancellationToken::new() }
     }
 
     /// The other side's libp2p identity, which says nothing about which node it is.
@@ -127,33 +143,79 @@ impl P2pStream {
     }
 }
 
-fn wait<T>(limit: Option<Duration>, work: impl std::future::Future<Output = io::Result<T>>) -> io::Result<T> {
-    runtime().block_on(async {
+fn wait<T>(stop: &CancellationToken, limit: Option<Duration>, work: impl std::future::Future<Output = io::Result<T>>) -> io::Result<T> {
+    let limited = async {
         match limit {
             Some(d) => timeout(d, work).await.unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into())),
             None => work.await,
+        }
+    };
+    runtime().block_on(async {
+        tokio::select! {
+            biased;
+            _ = stop.cancelled() => Err(io::ErrorKind::ConnectionAborted.into()),
+            done = limited => done,
         }
     })
 }
 
 impl Read for P2pStream {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        wait(self.timeouts.0, self.inner.read(buf))
+        wait(&self.stop, self.timeouts.0, self.inner.read(buf))
     }
 }
 
 impl Write for P2pStream {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        wait(self.timeouts.1, self.inner.write(buf))
+        wait(&self.stop, self.timeouts.1, self.inner.write(buf))
     }
     fn flush(&mut self) -> io::Result<()> {
-        wait(self.timeouts.1, self.inner.flush())
+        wait(&self.stop, self.timeouts.1, self.inner.flush())
     }
 }
 
 impl Wire for P2pStream {
     fn timeouts(&self) -> Timeouts { self.timeouts }
     fn set_timeouts(&mut self, timeouts: Timeouts) { self.timeouts = timeouts; }
+    fn origin(&self) -> Origin { self.origin.clone() }
+    fn stopper(&self) -> Stop {
+        let stop = self.stop.clone();
+        std::sync::Arc::new(move || stop.cancel())
+    }
+    fn split(self: Box<Self>) -> io::Result<Ends> {
+        let (reader, writer) = tokio::io::split(self.inner);
+        Ok((
+            Box::new(Half { inner: reader, limit: self.timeouts.0, stop: self.stop.clone() }),
+            Box::new(Half { inner: writer, limit: self.timeouts.1, stop: self.stop }),
+        ))
+    }
+}
+
+struct Half<T> {
+    inner: T,
+    limit: Option<Duration>,
+    stop: CancellationToken,
+}
+
+impl<T: AsyncRead + Unpin> Read for Half<T> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        wait(&self.stop, self.limit, self.inner.read(buf))
+    }
+}
+
+impl<T: AsyncWrite + Unpin> Write for Half<T> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        wait(&self.stop, self.limit, self.inner.write(buf))
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        wait(&self.stop, self.limit, self.inner.flush())
+    }
+}
+
+impl<T: AsyncWrite + Unpin + Send> WriteEnd for Half<T> {
+    fn close(&mut self) {
+        let _ = wait(&self.stop, self.limit, self.inner.shutdown());
+    }
 }
 
 /// A node's two libp2p identities.
@@ -215,11 +277,42 @@ enum Command {
 #[derive(Clone, Copy, PartialEq)]
 enum Link {
     Dialing,
-    Relayed(Instant),
+    /// Since when, and the relay's address.
+    Relayed(Instant, Option<IpAddr>),
     /// A direct connection exists, but a relayed one has not finished closing.
     Switching,
-    Direct,
+    Direct(Option<IpAddr>),
     Failed,
+}
+
+impl Link {
+    fn ip(self) -> Option<IpAddr> {
+        match self {
+            Link::Relayed(_, ip) | Link::Direct(ip) => ip,
+            _ => None,
+        }
+    }
+}
+
+/// An open connection to a peer.
+struct Connection {
+    /// Since when it has been relayed. None if it is direct.
+    relayed: Option<Instant>,
+    ip: Option<IpAddr>,
+}
+
+/// The address a connection really uses, which is the relay's if there is one.
+fn remote_ip(endpoint: &ConnectedPoint) -> Option<IpAddr> {
+    let address = match endpoint {
+        ConnectedPoint::Dialer { address, .. } => address,
+        ConnectedPoint::Listener { local_addr, .. } if endpoint.is_relayed() => local_addr,
+        ConnectedPoint::Listener { send_back_addr, .. } => send_back_addr,
+    };
+    match address.iter().next()? {
+        Protocol::Ip4(ip) => Some(ip.into()),
+        Protocol::Ip6(ip) => Some(ip.into()),
+        _ => None,
+    }
 }
 
 type OnStream = Box<dyn Fn(P2pStream) + Send>;
@@ -261,19 +354,21 @@ impl Endpoint {
             .or_else(|_| swarm.listen_on(listen(0)))
             .map_err(|e| fail(e.to_string()))?;
 
+        let (links_tx, links) = watch::channel(HashMap::<PeerId, Link>::new());
         let mut control = swarm.behaviour().stream.new_control();
         let reachable = on_stream.is_some();
         if let Some(on_stream) = on_stream {
             let mut incoming = control.accept(PROTOCOL).map_err(|e| fail(e.to_string()))?;
+            let links = links.clone();
             tokio::spawn(async move {
                 while let Some((peer, stream)) = incoming.next().await {
-                    on_stream(P2pStream::new(peer, stream));
+                    let link = links.borrow().get(&peer).copied();
+                    on_stream(P2pStream::new(peer, link, stream));
                 }
             });
         }
 
         let (command_tx, commands) = mpsc::unbounded_channel();
-        let (links_tx, links) = watch::channel(HashMap::new());
         let (addresses_tx, addresses) = watch::channel(Vec::new());
         let (settled_tx, settled) = watch::channel(relay.is_none());
         let driver = Driver {
@@ -332,8 +427,8 @@ impl Endpoint {
     pub fn is_direct(&self, addresses: &[String]) -> Option<bool> {
         let peer = addresses.first()?.parse().ok().and_then(|a| target(&a))?;
         match self.links.borrow().get(&peer)? {
-            Link::Direct | Link::Switching => Some(true),
-            Link::Relayed(_) => Some(false),
+            Link::Direct(_) | Link::Switching => Some(true),
+            Link::Relayed(..) => Some(false),
             _ => None,
         }
     }
@@ -352,7 +447,7 @@ impl Endpoint {
                 let link = links.borrow().get(&peer).copied();
                 let mut control = self.control.clone();
                 if let Ok(Ok(stream)) = timeout(DIAL_TIMEOUT, control.open_stream(peer, PROTOCOL)).await {
-                    return Ok(P2pStream::new(peer, stream));
+                    return Ok(P2pStream::new(peer, link, stream));
                 }
                 // The connection may just have dropped. Trying again makes sense once we know.
                 let _ = timeout(Duration::from_secs(1), links.wait_for(|l| l.get(&peer).copied() != link)).await;
@@ -372,9 +467,9 @@ impl Endpoint {
         loop {
             let link = links.borrow_and_update().get(&peer).copied();
             let patience = match link {
-                Some(Link::Direct) => return Ok(()),
-                Some(Link::Relayed(since)) if since.elapsed() >= HOLE_PUNCH_TIME => return Ok(()),
-                Some(Link::Relayed(since)) => HOLE_PUNCH_TIME.saturating_sub(since.elapsed()),
+                Some(Link::Direct(_)) => return Ok(()),
+                Some(Link::Relayed(since, _)) if since.elapsed() >= HOLE_PUNCH_TIME => return Ok(()),
+                Some(Link::Relayed(since, _)) => HOLE_PUNCH_TIME.saturating_sub(since.elapsed()),
                 Some(Link::Dialing | Link::Switching) => deadline.saturating_duration_since(tokio::time::Instant::now()),
                 Some(Link::Failed) => return Err(failed()),
                 None => Duration::ZERO,
@@ -411,8 +506,7 @@ struct Driver {
     settled: watch::Sender<bool>,
     /// Peers that have told us how they see us, for as long as we are connected to them.
     identified: HashSet<PeerId>,
-    /// Open connections, and since when each has been relayed. None if it is direct.
-    connections: HashMap<PeerId, HashMap<ConnectionId, Option<Instant>>>,
+    connections: HashMap<PeerId, HashMap<ConnectionId, Connection>>,
     /// Connections we asked for. Hole punching makes attempts of its own, not listed here.
     dialing: HashMap<PeerId, ConnectionId>,
     /// Whether others should be able to reach this endpoint.
@@ -520,10 +614,11 @@ impl Driver {
                     self.dialing.remove(&peer_id);
                 }
                 let connections = self.connections.entry(peer_id).or_default();
-                connections.insert(connection_id, endpoint.is_relayed().then(Instant::now));
+                let relayed = endpoint.is_relayed().then(Instant::now);
+                connections.insert(connection_id, Connection { relayed, ip: remote_ip(&endpoint) });
                 // libp2p picks a connection at random, so once one is direct drop the rest.
                 if !endpoint.is_relayed() {
-                    for (id, _) in connections.iter().filter(|(_, relayed)| relayed.is_some()) {
+                    for (id, _) in connections.iter().filter(|(_, c)| c.relayed.is_some()) {
                         self.swarm.close_connection(*id);
                     }
                 }
@@ -579,11 +674,11 @@ impl Driver {
         let link = match self.connections.get(&peer) {
             None => self.dialing.get(&peer).map(|_| Link::Dialing),
             Some(connections) => {
-                let is_direct = connections.values().any(|relayed| relayed.is_none());
-                Some(match connections.values().flatten().min() {
-                    None => Link::Direct,
-                    Some(_) if is_direct => Link::Switching,
-                    Some(since) => Link::Relayed(*since),
+                let direct = connections.values().find(|c| c.relayed.is_none());
+                Some(match connections.values().filter_map(|c| Some((c.relayed?, c.ip))).min() {
+                    None => Link::Direct(direct.and_then(|c| c.ip)),
+                    Some(_) if direct.is_some() => Link::Switching,
+                    Some((since, ip)) => Link::Relayed(since, ip),
                 })
             }
         };

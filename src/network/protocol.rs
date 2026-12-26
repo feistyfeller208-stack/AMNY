@@ -4,6 +4,10 @@ use std::io::{Read, Write};
 pub const MAX_HEADER: usize = 128 * 1024;
 pub const MAX_BODY: usize = 8 * 1024 * 1024;
 
+/// What a node can do. 1: passes connections along, and marks those it does.
+/// Nodes that do not say are older than that.
+pub const VERSION: u32 = 1;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PeerWire {
     pub public_key: String,
@@ -23,12 +27,16 @@ pub enum Message {
         advertised_addr: Option<String>, 
         #[serde(default)]
         p2p: Vec<String>,
+        #[serde(default)]
+        version: u32,
     },
     Welcome { 
         peers: Vec<PeerWire>,
         advertised_addr: Option<String>, 
         #[serde(default)]
         p2p: Vec<String>,
+        #[serde(default)]
+        version: u32,
     },
     Put { 
         position: String, 
@@ -43,6 +51,11 @@ pub enum Message {
         position: String,
         token: [u8; 32],
     },
+    /// Asks a node to connect us to another one. After its Ack, everything on this channel
+    /// goes there and back.
+    Forward { to: String },
+    /// It cannot pass another connection along right now. Later it can.
+    Busy,
     Ack,
     Error { message: String },
 }
