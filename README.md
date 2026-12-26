@@ -19,7 +19,7 @@ The file never travels. Only its mathematical shadow does.
 
 ## What Does AMNY Do Better?
 Compared to existing tools:
-* **vs. Signal / WhatsApp:** Hides the connection entirely, not just the content. Nodes cannot see who is talking.
+* **vs. Signal / WhatsApp:** Hides more than the content. The nodes storing your file cannot tell whose it is or who it is for.
 * **vs. Tor / I2P:** Designed specifically for large file transfers and storage, not just web browsing. It uses Shamir's math rather than onion routing.
 * **vs. IPFS:** IPFS is public by default. Anyone with the hash can download the file. AMNY is private by default; only the shared secret can locate the fragments.
 
