@@ -43,7 +43,9 @@ fn spawn(name: &str) -> T {
     let dir = std::env::temp_dir().join(format!("amny_hidden_{}_{}", std::process::id(), name));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
-    T { node: Node::start(&keys, 0, dir.clone()).unwrap(), keys, dir }
+    let node = Node::start(&keys, 0, dir.clone()).unwrap();
+    node.ask_before_being_seen(|| true);
+    T { node, keys, dir }
 }
 
 fn knows(who: &T, key: String, port: u16) {

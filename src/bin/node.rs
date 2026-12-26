@@ -2,7 +2,7 @@ use std::env;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
@@ -11,7 +11,7 @@ use amny::network::channel::{HAS_NO_PASSWORD, NEEDS_PASSWORD, WRONG_PASSWORD};
 use amny::network::p2p::local_ip;
 use amny::network::password::JoinPassword;
 use amny::node::disk::free_space;
-use amny::node::explain::{address_note, key_note, nothing_found, offline_note};
+use amny::node::explain::{address_note, key_note, nothing_found, offline_note, skipped_note};
 use amny::node::runtime::{Node, DEFAULT_PORT};
 use amny::node::transfer::{receive_next, send_next, Received, Sequences};
 
@@ -38,6 +38,11 @@ fn prompt(label: &str) -> Result<String, String> {
         })
         .collect();
     Ok(cleaned.trim().to_string())
+}
+
+fn may_be_seen() -> bool {
+    println!("No other node can pass the pieces along right now. The nodes that keep them would see your IP address.");
+    prompt("Type yes to go on anyway: ").is_ok_and(|answer| answer.eq_ignore_ascii_case("yes"))
 }
 
 fn short(key: &str) -> &str {
@@ -187,6 +192,10 @@ fn run() -> Result<(), String> {
     println!("\nYour public key:\n{}\n", my_hex);
 
     let node = Node::start(&keys, port, dir.clone())?;
+    // One answer counts for everything a command does.
+    let answer: Arc<Mutex<Option<bool>>> = Arc::default();
+    let remembered = Arc::clone(&answer);
+    node.ask_before_being_seen(move || *remembered.lock().unwrap().get_or_insert_with(may_be_seen));
 
     // libp2p is tried first for every connection. Without it, plain TCP still works.
     if let Err(e) = node.enable_p2p() {
@@ -246,6 +255,7 @@ fn run() -> Result<(), String> {
 
     loop {
         let input = prompt("> ")?;
+        *answer.lock().unwrap() = None;
         if input.is_empty() {
             continue;
         }
@@ -372,13 +382,15 @@ fn run() -> Result<(), String> {
                             name_override = None;
                             count += 1;
                         }
-                        Ok(Received::Nothing { unreachable }) => {
+                        Ok(Received::Nothing { unreachable, skipped }) => {
                             let known = node.known_nodes();
                             if count == 0 {
-                                println!("{}", nothing_found(&contact.name, &contact.public_key_hex, &my_hex, &known, &unreachable));
+                                println!("{}", nothing_found(&contact.name, &contact.public_key_hex, &my_hex, &known, &unreachable, skipped));
                                 show_password_problem(&node);
-                            } else if let Some(note) = offline_note(&unreachable, node.node_count()) {
-                                println!("{}\nThere may be more files waiting there.", note);
+                            } else {
+                                for note in [offline_note(&unreachable, node.node_count()), skipped_note(skipped)].into_iter().flatten() {
+                                    println!("{}\nThere may be more files waiting there.", note);
+                                }
                             }
                             break;
                         }

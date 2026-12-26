@@ -27,6 +27,7 @@ fn spawn(name: &str) -> T {
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
     let node = Node::start(&keys, 0, dir.clone()).unwrap();
+    node.ask_before_being_seen(|| true);
     T { node, keys, dir }
 }
 

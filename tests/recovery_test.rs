@@ -52,7 +52,9 @@ fn spawn(name: &str) -> T {
     let dir = std::env::temp_dir().join(format!("amny_recovery_{}_{}", std::process::id(), name));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
-    T { node: Node::start(&keys, 0, dir.clone()).unwrap(), keys, dir }
+    let node = Node::start(&keys, 0, dir.clone()).unwrap();
+    node.ask_before_being_seen(|| true);
+    T { node, keys, dir }
 }
 
 fn pair(name: &str) -> (T, T) {
@@ -78,8 +80,8 @@ fn an_outdated_key_is_pointed_out() {
     let old = KeyPair::generate().public_key_hex();
     a.send(&b.key(), &a.file("f", 50_000, 1), &mut |_| {}).unwrap();
 
-    let Received::Nothing { unreachable } = b.receive(&old, 1).unwrap() else { panic!("the old key cannot find it") };
-    let text = nothing_found("ann", &old, &b.key(), &b.node.known_nodes(), &unreachable);
+    let Received::Nothing { unreachable, .. } = b.receive(&old, 1).unwrap() else { panic!("the old key cannot find it") };
+    let text = nothing_found("ann", &old, &b.key(), &b.node.known_nodes(), &unreachable, 0);
     assert!(text.contains("add ann <key>"), "{}", text);
     assert!(text.contains(&b.key()), "ann may have an old key for us too: {}", text);
     assert!(!text.contains("did not answer"), "{}", text);
@@ -87,7 +89,7 @@ fn an_outdated_key_is_pointed_out() {
     // Before sending, too. And no false alarm when the key is right.
     assert!(key_note("bob", &old, &a.node.known_nodes()).is_some());
     assert!(key_note("bob", &b.key(), &a.node.known_nodes()).is_none());
-    assert!(!nothing_found("ann", &a.key(), &b.key(), &b.node.known_nodes(), &[]).contains("add ann"));
+    assert!(!nothing_found("ann", &a.key(), &b.key(), &b.node.known_nodes(), &[], 0).contains("add ann"));
     assert!(b.receive(&a.key(), 1).unwrap().file().is_some());
 }
 
@@ -101,11 +103,11 @@ fn offline_nodes_are_named_when_nothing_is_found() {
     c.node.shutdown();
     std::thread::sleep(std::time::Duration::from_millis(300));
 
-    let Received::Nothing { unreachable } = b.receive(&a.key(), 1).unwrap() else { panic!("nobody is online") };
+    let Received::Nothing { unreachable, .. } = b.receive(&a.key(), 1).unwrap() else { panic!("nobody is online") };
     let mut expected = vec![a.key(), c.key()];
     expected.sort();
     assert_eq!(unreachable, expected);
-    let text = nothing_found("ann", &a.key(), &b.key(), &b.node.known_nodes(), &unreachable);
+    let text = nothing_found("ann", &a.key(), &b.key(), &b.node.known_nodes(), &unreachable, 0);
     assert!(text.contains("2 of 2 other nodes did not answer"), "{}", text);
     assert!(text.contains(&a.key()[..12]) && text.contains(&c.key()[..12]), "{}", text);
 }
@@ -114,8 +116,8 @@ fn offline_nodes_are_named_when_nothing_is_found() {
 fn a_node_that_knows_nobody_says_so() {
     let b = spawn("alone");
     let from = KeyPair::generate().public_key_hex();
-    let Received::Nothing { unreachable } = b.receive(&from, 1).unwrap() else { panic!() };
-    assert!(nothing_found("ann", &from, &b.key(), &b.node.known_nodes(), &unreachable).contains("knows no other nodes"));
+    let Received::Nothing { unreachable, .. } = b.receive(&from, 1).unwrap() else { panic!() };
+    assert!(nothing_found("ann", &from, &b.key(), &b.node.known_nodes(), &unreachable, 0).contains("knows no other nodes"));
 }
 
 #[test]

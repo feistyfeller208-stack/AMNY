@@ -34,6 +34,16 @@ pub fn offline_note(unreachable: &[String], known: usize) -> Option<String> {
     ))
 }
 
+/// `skipped` is how many nodes we left out, because they would have seen our IP address.
+pub fn skipped_note(skipped: usize) -> Option<String> {
+    (skipped > 0).then(|| format!(
+        "{skipped} other node{} not asked, because {} would have seen your IP address.\n\
+         Try again when at least 2 other nodes are online.",
+        if skipped == 1 { " was" } else { "s were" },
+        if skipped == 1 { "it" } else { "they" },
+    ))
+}
+
 /// `seen_by` is how many nodes we had to connect to ourselves for a transfer, and
 /// `middle_holds` whether a node in between may keep pieces too.
 pub fn address_note(seen_by: usize, middle_holds: bool) -> Option<String> {
@@ -54,7 +64,7 @@ pub fn address_note(seen_by: usize, middle_holds: bool) -> Option<String> {
     (!notes.is_empty()).then(|| notes.join("\n"))
 }
 
-pub fn nothing_found(name: &str, key: &str, my_key: &str, known: &[NodeEntry], unreachable: &[String]) -> String {
+pub fn nothing_found(name: &str, key: &str, my_key: &str, known: &[NodeEntry], unreachable: &[String], skipped: usize) -> String {
     let used = known.iter().filter(|e| e.checked).count();
     let mut lines = vec![format!("Nothing from {name} yet.")];
     if used == 0 && unreachable.is_empty() {
@@ -67,6 +77,7 @@ pub fn nothing_found(name: &str, key: &str, my_key: &str, known: &[NodeEntry], u
     if let Some(note) = offline_note(unreachable, used) {
         lines.push(format!("{note}\nA file may be waiting there. Try again when they are online."));
     }
+    lines.extend(skipped_note(skipped));
     lines.extend(key_note(name, key, known));
     lines.push(format!("{name} must also have your current key saved. It is:\n{my_key}"));
     lines.join("\n\n")

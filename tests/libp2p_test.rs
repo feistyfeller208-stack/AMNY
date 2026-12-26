@@ -34,6 +34,7 @@ fn spawn(name: &str, relay: Option<&str>) -> T {
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
     let node = Node::start(&keys, 0, dir.clone()).unwrap();
+    node.ask_before_being_seen(|| true);
     node.set_relay(relay.map(str::to_string)).unwrap();
     node.enable_p2p().unwrap();
     if relay.is_some() {

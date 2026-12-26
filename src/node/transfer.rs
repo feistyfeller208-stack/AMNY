@@ -12,7 +12,7 @@ use crate::henzi::trace::{
     HenziTrace, DEFAULT_TTL_SECS, CHUNK_SIZE, MAX_FILE_SIZE, THRESHOLD, TOTAL_SHARES,
 };
 use crate::network::nodes::Holder;
-use crate::node::explain::offline_note;
+use crate::node::explain::{offline_note, skipped_note};
 use crate::node::runtime::{Node, Pool};
 
 pub const REPLICAS: usize = 3;
@@ -111,6 +111,9 @@ fn receivers_middles(node: &Node, shared: &[u8], sender: &str, receiver: &str) -
     }).take(2).collect()
 }
 
+const NOT_SENT: &str = "Not sent, because other nodes would have seen your IP address.\n\
+                        Try again when at least 2 other nodes are online.";
+
 fn place_fragment(node: &Node, pool: &mut Pool, position: &str, frag: &Fragment) -> Result<(usize, usize), String> {
     let mut total = 0; let mut remote = 0; let mut last_err = "no node was reachable".to_string();
     for holder in pool.middles_last(node, node.ranked(position)) {
@@ -123,6 +126,8 @@ fn place_fragment(node: &Node, pool: &mut Pool, position: &str, frag: &Fragment)
             Err(e) => last_err = e,
         }
     }
+    // Then the file would only be here, and that is not what sending means.
+    if remote == 0 && pool.skipped() > 0 { return Err(NOT_SENT.to_string()); }
     if total == 0 { Err(last_err) } else { Ok((total, remote)) }
 }
 
@@ -281,7 +286,9 @@ fn place_file(
                     data: ef.data 
                 };
                 let (total, remote) = place_fragment(node, &mut pool, &ef.position, &frag)
-                    .map_err(|reason| format!("Could not store fragment {} of chunk {}: {}", ef.fragment_index, chunk_index + 1, reason))?;
+                    .map_err(|reason| if reason == NOT_SENT { reason } else {
+                        format!("Could not store fragment {} of chunk {}: {}", ef.fragment_index, chunk_index + 1, reason)
+                    })?;
                 
                 if chunk_index == 0 { first_chunk_fragments += 1; }
                 min_replicas = min_replicas.min(total);
@@ -296,14 +303,14 @@ fn place_file(
     if let Err(e) = outcome {
         let started = sending_order(total_chunks).take(chunks_started as usize);
         remove_chunks(node, &mut pool, shared.as_bytes(), &file_id, started);
-        let offline = pool.unreachable();
-        let outcome = match offline_note(&offline, node.node_count()) {
+        let outcome = match offline_note(&pool.unreachable(), node.node_count()) {
             Some(note) => format!("{}. Fragments left there expire within 3 days.", note),
+            None if pool.left_behind() => "Fragments left on other nodes expire within 3 days.".to_string(),
             None => "The fragments already placed were removed.".to_string(),
         };
         return Err(SendError {
             message: format!("{}\n{}", e, outcome),
-            nothing_left: offline.is_empty() && first_chunk_fragments < THRESHOLD,
+            nothing_left: !pool.left_behind() && first_chunk_fragments < THRESHOLD,
         });
     }
 
@@ -325,8 +332,9 @@ pub struct ReceiveReport {
 
 pub enum Received {
     File(ReceiveReport),
-    /// Nothing was found, but these nodes did not answer, so they may hold something.
-    Nothing { unreachable: Vec<String> },
+    /// Nothing was found, but these nodes did not answer, so they may hold something. So may
+    /// the ones that were `skipped`, because they would have seen our IP address.
+    Nothing { unreachable: Vec<String>, skipped: usize },
 }
 
 impl Received {
@@ -383,7 +391,8 @@ fn fetch_and_decode(node: &Node, pool: &mut Pool, shared: &[u8], file_id: &str, 
     }
     let parts = fetch_chunk(node, pool, shared, file_id, chunk_index, TOTAL_SHARES as usize);
     if parts.len() < THRESHOLD as usize {
-        let note = offline_note(&pool.unreachable(), node.node_count()).map(|n| format!("\n{}", n)).unwrap_or_default();
+        let notes = [offline_note(&pool.unreachable(), node.node_count()), skipped_note(pool.skipped())];
+        let note: String = notes.into_iter().flatten().map(|n| format!("\n{}", n)).collect();
         return Err(format!("Chunk {}: only {} of {} fragments reachable.{}", chunk_index + 1, parts.len(), THRESHOLD, note));
     }
     HenziTrace::decode_chunk(&parts, shared, file_id).map(Some).map_err(|e| format!("Chunk {}: {}", chunk_index + 1, e))
@@ -453,5 +462,5 @@ pub fn receive_next(
             seen_by: pool.seen_by(), asked: pool.asked(), middle_holds: pool.middle_may_hold(node),
         }));
     }
-    Ok(Received::Nothing { unreachable: pool.unreachable() })
+    Ok(Received::Nothing { unreachable: pool.unreachable(), skipped: pool.skipped() })
 }

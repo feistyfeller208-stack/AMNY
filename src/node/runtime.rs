@@ -355,8 +355,11 @@ pub struct Pool {
     doubts: HashMap<String, usize>,
     /// Nodes that could not reach a holder that seemed fine to us.
     refused: HashSet<String>,
-    /// Holders that we had to connect to ourselves.
+    /// Whether we may connect to holders ourselves, once we had to ask.
+    may_be_seen: Option<bool>,
+    /// Holders that we had to connect to ourselves, and those we left out because we may not.
     direct: HashSet<String>,
+    skipped: HashSet<String>,
     /// The nodes that whoever collects goes through, best first. Both sides know them, so
     /// the sender can keep them free of fragments. The second is there for when the first
     /// cannot reach a holder, or may be one itself.
@@ -392,6 +395,8 @@ enum Refusal {
 enum Missed {
     Offline(String),
     Busy,
+    /// It would have seen our IP address.
+    Skipped,
 }
 
 impl Pool {
@@ -416,6 +421,14 @@ impl Pool {
 
     /// How many holders saw our IP address, because no other node could pass us along.
     pub fn seen_by(&self) -> usize { self.direct.len() }
+
+    /// How many holders we left out, because they would have seen our IP address.
+    pub fn skipped(&self) -> usize { self.skipped.len() }
+
+    /// Whether some of what we stored is still at nodes that we cannot get to now.
+    pub fn left_behind(&self) -> bool {
+        !self.dead.is_empty() || !self.missed.is_empty() || self.skipped.iter().any(|key| self.holding.contains(key))
+    }
 
     /// The nodes that saw our IP address because we asked them to pass us along.
     pub fn asked(&self) -> Vec<String> { self.asked.iter().cloned().collect() }
@@ -508,7 +521,7 @@ impl Pool {
 
     /// Connects to a holder through another node. We only go there ourselves if there is
     /// no node to ask, not if one says that it is busy or cannot reach the holder: a holder
-    /// could arrange that to see who we are.
+    /// could arrange that to see who we are. And only if the person behind this node agrees.
     fn connect_once(&mut self, node: &Node, e: &NodeEntry) -> Result<Conn, Missed> {
         let working: HashSet<String> = self.conns.values().filter_map(|c| c.via.clone()).collect();
         let mut refusals: Vec<(String, String)> = Vec::new();
@@ -548,6 +561,7 @@ impl Pool {
             }
             return Err(Missed::Offline(why));
         }
+        if !*self.may_be_seen.get_or_insert_with(|| node.may_be_seen()) { return Err(Missed::Skipped); }
         let channel = node.connect_to(e).map_err(Missed::Offline)?;
         self.direct.insert(e.public_key.clone());
         Ok(Conn { channel, via: None, used: Instant::now() })
@@ -587,6 +601,10 @@ impl Pool {
                     Err(Missed::Busy) => {
                         self.missed.insert(key);
                         return Err("The nodes that could pass it along are busy".to_string());
+                    }
+                    Err(Missed::Skipped) => {
+                        self.skipped.insert(key);
+                        return Err("It would have seen our IP address".to_string());
                     }
                     Err(Missed::Offline(err)) => {
                         self.dead.insert(key);
@@ -632,6 +650,8 @@ pub struct Node {
     /// our IP address, so we keep to the same few as long as they work.
     middles: Mutex<Vec<String>>,
     middle_order: RandomState,
+    /// Asks whether nodes that keep fragments may see our IP address.
+    ask_to_be_seen: OnceLock<Box<dyn Fn() -> bool + Send + Sync>>,
     /// None if everyone may join.
     password: RwLock<Option<Arc<JoinPassword>>>,
     /// The last node that turned out to be in another network, and what is wrong.
@@ -673,6 +693,7 @@ impl Node {
             forwards: Places::new(MAX_FORWARDS, FORWARD_IDLE),
             middles: Mutex::new(Vec::new()),
             middle_order: RandomState::new(),
+            ask_to_be_seen: OnceLock::new(),
             password: RwLock::new(password.map(Arc::new)),
             password_problem: Mutex::new(None),
             shutdown: AtomicBool::new(false),
@@ -718,6 +739,15 @@ impl Node {
     }
 
     pub fn p2p(&self) -> Option<&P2p> { self.p2p.get() }
+
+    /// `ask` decides, once per transfer, whether we connect to the nodes that keep the
+    /// fragments ourselves if no other node can pass us along. They then see our IP address.
+    /// Without it, we never do.
+    pub fn ask_before_being_seen(&self, ask: impl Fn() -> bool + Send + Sync + 'static) {
+        let _ = self.ask_to_be_seen.set(Box::new(ask));
+    }
+
+    fn may_be_seen(&self) -> bool { self.ask_to_be_seen.get().is_some_and(|ask| ask()) }
 
     /// Takes a connection somebody made to us, if there is room for it.
     fn welcome(self: &Arc<Self>, stream: impl Wire + 'static, peer_ip: Option<IpAddr>) {

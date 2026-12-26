@@ -24,7 +24,7 @@ Compared to existing tools:
 * **vs. IPFS:** IPFS is public by default. Anyone with the hash can download the file. AMNY is private by default; only the shared secret can locate the fragments.
 
 ## Status: Proof of Concept
-AMNY is currently in active development. The core cryptographic protocol is fully implemented and passes 120 automated tests, including adversarial security reviews. 
+AMNY is currently in active development. The core cryptographic protocol is fully implemented and passes 130 automated tests, including adversarial security reviews. 
 
 **What works:**
 * X25519 key exchange (via libsodium)
@@ -69,7 +69,7 @@ By default, anyone who can reach your node can join. With a join password, only 
 * Use a created password. One you make up yourself is easier to guess.
 
 ## Hiding Your IP Address
-The nodes storing your file do not see which IP address is behind it. Your node reaches them through another node, and that is the only one they see. This happens by itself if at least 2 other nodes are online. With fewer, your node connects directly and tells you.
+The nodes storing your file do not see which IP address is behind it. Your node reaches them through another node, and that is the only one they see. This happens by itself if at least 2 other nodes are online. With fewer, your node asks you first, when you send and when you collect. Unless you type yes, it doesn't connect to them.
 
 * The node in between sees your IP address and which nodes you use, but not what you send or collect.
 * With at least 5 other nodes online, it does not store any of your file either. With fewer it might, and your node tells you.
