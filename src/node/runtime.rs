@@ -1404,6 +1404,29 @@ mod tests {
     }
 
     #[test]
+    fn deleting_leaves_out_the_receivers_nodes_only_if_it_has_to() {
+        let dir = std::env::temp_dir().join(format!("amny_delete_{}", std::process::id()));
+        let node = Node::start(&KeyPair::generate(), 0, dir.clone()).unwrap();
+        let keys: Vec<String> = (1..=5).map(|n| format!("{n:064x}")).collect();
+        let entry = |key: &String| NodeEntry::new(key.clone(), "127.0.0.1".into(), 1);
+        let asked = |pool: &Pool| -> Vec<bool> { keys[..3].iter().map(|k| pool.should_delete_at(&node, &Holder::Remote(entry(k)))).collect() };
+        for (known, expected) in [
+            (3, [true, true, true]),  // both may hold something
+            (4, [false, true, true]), // only the second may, so nobody could pass us along to the first
+            (5, [true, true, true]),  // the sender may have known fewer nodes than we do
+        ] {
+            for key in &keys[..known] { node.table.lock().unwrap().upsert_direct(entry(key)); }
+            let mut pool = Pool::for_collecting(keys[..2].to_vec());
+            assert_eq!(asked(&pool), expected, "{known} others");
+            assert!(pool.should_delete_at(&node, &Holder::Local));
+            pool.holding.insert(keys[0].clone());
+            assert!(asked(&pool)[0], "it does hold something");
+        }
+        node.shutdown();
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn a_node_that_cannot_pass_us_along_is_not_asked() {
         let dir = std::env::temp_dir().join(format!("amny_older_{}", std::process::id()));
         let node = Node::start(&KeyPair::generate(), 0, dir.clone()).unwrap();
