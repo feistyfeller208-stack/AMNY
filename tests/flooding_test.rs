@@ -50,7 +50,7 @@ fn made_up() -> PeerWire {
 /// Announces `keys` to `to` the way a node at `port` would.
 fn announce(keys: &KeyPair, to: &T, port: u16) -> Message {
     let mut c = Channel::connect(dial("127.0.0.1", to.node.port, 3).unwrap(), &keys.secret, None, None).unwrap();
-    write_frame(&mut c, &Message::Announce { port, advertised_addr: None, p2p: vec![] }, &[]).unwrap();
+    write_frame(&mut c, &Message::Announce { port, advertised_addr: None, p2p: vec![], version: 1 }, &[]).unwrap();
     read_frame(&mut c).unwrap().0
 }
 
@@ -76,7 +76,7 @@ fn attacker() -> Attacker {
                 while let Ok((msg, _)) = read_frame(&mut c) {
                     let reply = match msg {
                         Message::Announce { .. } => Message::Welcome {
-                            peers: (0..64).map(|_| made_up()).collect(), advertised_addr: None, p2p: vec![],
+                            peers: (0..64).map(|_| made_up()).collect(), advertised_addr: None, p2p: vec![], version: 1,
                         },
                         _ => Message::Ack,
                     };
@@ -210,7 +210,7 @@ fn an_attacker_who_keeps_us_busy_does_not_delay_others() {
     let port = silent.local_addr().unwrap().port();
     for _ in 0..40 {
         let mut c = Channel::connect(dial("127.0.0.1", a.node.port, 3).unwrap(), &KeyPair::generate().secret, None, None).unwrap();
-        write_frame(&mut c, &Message::Announce { port, advertised_addr: None, p2p: vec![] }, &[]).unwrap();
+        write_frame(&mut c, &Message::Announce { port, advertised_addr: None, p2p: vec![], version: 1 }, &[]).unwrap();
         thread::spawn(move || read_frame(&mut c).map(|_| ()));
     }
     thread::sleep(std::time::Duration::from_millis(500));

@@ -376,7 +376,7 @@ fn a_node_passes_a_limited_number_along_and_recovers() {
     knows(&m, h.key(), h.node.port);
     let open: Vec<_> = (0..MAX_FORWARDS).map(|_| ask(&m, &h.key())).collect();
     assert!(open.iter().all(|(_, reply)| matches!(reply, Message::Ack)));
-    assert!(matches!(ask(&m, &h.key()).1, Message::Error { .. }));
+    assert!(matches!(ask(&m, &h.key()).1, Message::Busy));
     drop(open);
     let mut free = false;
     for _ in 0..50 {

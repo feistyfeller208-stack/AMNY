@@ -6,42 +6,30 @@
 //! the node in between sees who is connected to whom but not what they say.
 
 use std::io::{self, Read};
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
+use std::time::Duration;
 
 use crate::network::channel::{Wire, WriteEnd};
 
 /// How many connections a node passes along at once.
 pub const MAX_FORWARDS: usize = 64;
-
-#[derive(Default)]
-pub struct Slots(AtomicUsize);
-
-pub struct Slot<'a>(&'a AtomicUsize);
-
-impl Slots {
-    /// None if all are taken. Dropping a slot frees it.
-    pub fn take(&self) -> Option<Slot<'_>> {
-        self.0
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| (n < MAX_FORWARDS).then_some(n + 1))
-            .ok()
-            .map(|_| Slot(&self.0))
-    }
-}
-
-impl Drop for Slot<'_> {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::SeqCst);
-    }
-}
+/// When there is no room left, one that has not been used for this long gives up its place.
+pub const FORWARD_IDLE: Duration = Duration::from_secs(30);
 
 /// Passes everything between `a` and `b` along until one side closes, or `allowed` says no.
+/// That is asked whenever something arrives and when a side closes.
 pub fn pipe(a: Box<dyn Wire>, b: Box<dyn Wire>, allowed: impl Fn() -> bool + Sync) -> io::Result<()> {
+    let stops = [a.stopper(), b.stopper()];
     let (a_in, a_out) = a.split()?;
     let (b_in, b_out) = b.split()?;
+    let one_way = |from, to| {
+        copy(from, to, &allowed);
+        // Otherwise the other direction may still have something to say.
+        if !allowed() { stops.iter().for_each(|stop| stop()); }
+    };
     thread::scope(|threads| {
-        threads.spawn(|| copy(a_in, b_out, &allowed));
-        copy(b_in, a_out, &allowed);
+        threads.spawn(|| one_way(a_in, b_out));
+        one_way(b_in, a_out);
     });
     Ok(())
 }

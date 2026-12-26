@@ -177,7 +177,7 @@ fn storage_requests_do_not_come_from_the_nodes_own_libp2p_identity() {
             let mut c = Channel::accept(stream, &keys.secret, None).unwrap();
             while let Ok((msg, _)) = read_frame(&mut c) {
                 let reply = match msg {
-                    Message::Announce { .. } => Message::Welcome { peers: vec![], advertised_addr: None, p2p: vec![] },
+                    Message::Announce { .. } => Message::Welcome { peers: vec![], advertised_addr: None, p2p: vec![], version: 1 },
                     _ => Message::Ack,
                 };
                 seen.lock().unwrap().push((peer, matches!(msg, Message::Put { .. })));
@@ -215,7 +215,7 @@ fn checking_a_newcomer_does_not_show_it_who_stores_our_fragments() {
 
     let stream = newcomer.home.open(&a.node.p2p().unwrap().home.addresses()).unwrap();
     let mut c = Channel::connect(stream, &keys.secret, None, None).unwrap();
-    write_frame(&mut c, &Message::Announce { port: 0, advertised_addr: None, p2p: newcomer.home.addresses() }, &[]).unwrap();
+    write_frame(&mut c, &Message::Announce { port: 0, advertised_addr: None, p2p: newcomer.home.addresses(), version: 1 }, &[]).unwrap();
     assert!(matches!(read_frame(&mut c), Ok((Message::Welcome { .. }, _))));
 
     assert!(a.node.known_nodes().iter().any(|e| e.public_key == key && e.checked));

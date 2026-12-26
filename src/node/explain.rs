@@ -34,12 +34,24 @@ pub fn offline_note(unreachable: &[String], known: usize) -> Option<String> {
     ))
 }
 
-/// `seen_by` is how many nodes we had to connect to ourselves for a transfer.
-pub fn address_note(seen_by: usize) -> Option<String> {
-    (seen_by > 0).then(|| format!(
-        "Note: {seen_by} of the nodes that keep the pieces saw your IP address, because no other node\n\
-         could pass them along. That takes at least 2 other nodes that are online and up to date."
-    ))
+/// `seen_by` is how many nodes we had to connect to ourselves for a transfer, and
+/// `middle_holds` whether a node in between may keep pieces too.
+pub fn address_note(seen_by: usize, middle_holds: bool) -> Option<String> {
+    let mut notes = Vec::new();
+    if seen_by > 0 {
+        notes.push(format!(
+            "Note: {seen_by} of the nodes that keep the pieces saw your IP address, because no other node\n\
+             could pass them along. That takes at least 2 other nodes that are online and up to date."
+        ));
+    }
+    if middle_holds {
+        notes.push(
+            "Note: the node that passed the pieces along saw your IP address, and it may keep some of them too.\n\
+             That does not happen with at least 5 other nodes online."
+                .to_string(),
+        );
+    }
+    (!notes.is_empty()).then(|| notes.join("\n"))
 }
 
 pub fn nothing_found(name: &str, key: &str, my_key: &str, known: &[NodeEntry], unreachable: &[String]) -> String {

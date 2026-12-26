@@ -15,18 +15,22 @@ use snow::{Builder, HandshakeState, TransportState};
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Shutdown, TcpStream};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use crate::network::nodes::Origin;
 use crate::network::password::JoinPassword;
 
 const NOISE_PATTERN: &str = "Noise_XX_25519_ChaChaPoly_SHA256";
 const NOISE_PATTERN_WITH_PASSWORD: &str = "Noise_XXpsk3_25519_ChaChaPoly_SHA256";
 const PROLOGUE: &[u8] = b"amny-node-v2";
-const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+/// For all of it together, however slowly the other side sends.
+const HANDSHAKE_TIME: Duration = Duration::from_secs(10);
 const MAX_SEGMENT: usize = 65535; // Noise's limit for one message
 const TAG_SIZE: usize = 16;
 /// Sent instead of a handshake message, only so that the other side can say what is wrong.
 const REFUSAL: &[u8] = b"amny: join password";
+/// Sent ahead of the handshake by a node that passes the connection along for another one.
+const PASSED_ALONG: &[u8] = b"amny: passed along";
 
 pub const NEEDS_PASSWORD: &str = "That network needs a join password";
 pub const WRONG_PASSWORD: &str = "That network has a different join password";
@@ -39,6 +43,9 @@ pub fn is_password_problem(error: &str) -> bool {
 
 /// Read and write timeouts.
 pub type Timeouts = (Option<Duration>, Option<Duration>);
+
+/// Ends a connection, also while other threads are reading from it or writing to it.
+pub type Stop = Arc<dyn Fn() + Send + Sync>;
 
 /// The sending half of a connection.
 pub trait WriteEnd: Write + Send {
@@ -54,8 +61,8 @@ pub type Ends = (Box<dyn Read + Send>, Box<dyn WriteEnd>);
 pub trait Wire: Read + Write + Send {
     fn timeouts(&self) -> Timeouts;
     fn set_timeouts(&mut self, timeouts: Timeouts);
-    /// Where the other side really is, or the relay in between.
-    fn remote_ip(&self) -> Option<IpAddr>;
+    fn origin(&self) -> Origin;
+    fn stopper(&self) -> Stop;
     fn split(self: Box<Self>) -> io::Result<Ends>;
 }
 
@@ -67,7 +74,11 @@ impl Wire for TcpStream {
         self.set_read_timeout(timeouts.0).ok();
         self.set_write_timeout(timeouts.1).ok();
     }
-    fn remote_ip(&self) -> Option<IpAddr> { self.peer_addr().ok().map(|a| a.ip()) }
+    fn origin(&self) -> Origin { Origin { ip: self.peer_addr().ok().map(|a| a.ip()), relayed: None } }
+    fn stopper(&self) -> Stop {
+        let stream = self.try_clone();
+        Arc::new(move || if let Ok(stream) = &stream { stream.shutdown(Shutdown::Both).ok(); })
+    }
     fn split(self: Box<Self>) -> io::Result<Ends> { Ok((Box::new(self.try_clone()?), self)) }
 }
 
@@ -79,8 +90,16 @@ pub struct Channel {
     stream: Box<dyn Wire>,
     noise: TransportState,
     remote_key: String,
+    passed_along: bool,
     incoming: Incoming,
     outgoing: Vec<u8>,
+}
+
+/// Tells the node at the other end that this connection is somebody else's. It then does not
+/// pass it along once more. Otherwise one connection could go round and round between nodes
+/// until none of them had room for anybody else.
+pub fn mark_passed_along(stream: &mut (impl Write + ?Sized)) -> Result<(), String> {
+    write_segment(stream, PASSED_ALONG).and_then(|_| stream.flush()).map_err(failed)
 }
 
 impl Channel {
@@ -90,10 +109,11 @@ impl Channel {
     pub fn connect(
         mut stream: impl Wire + 'static, secret: &SecretKey, expected: Option<&str>, password: Option<&JoinPassword>,
     ) -> Result<Channel, String> {
-        let timeouts = begin_handshake(&mut stream);
+        let timeouts = stream.timeouts();
+        let mut limited = Limited::new(&mut stream);
         let mut hs = builder(secret, password)?.build_initiator().map_err(failed)?;
-        send(&mut stream, &mut hs)?;
-        let answer = read_segment(&mut stream).map_err(failed)?;
+        send(&mut limited, &mut hs)?;
+        let answer = read_segment(&mut limited).map_err(failed)?;
         if answer == REFUSAL {
             return Err(NEEDS_PASSWORD.to_string());
         }
@@ -103,32 +123,37 @@ impl Channel {
         if expected.is_some_and(|k| !k.eq_ignore_ascii_case(&remote_key)) {
             return Err("A different node answered at this address".to_string());
         }
-        send(&mut stream, &mut hs)?;
+        send(&mut limited, &mut hs)?;
         let mut noise = hs.into_transport_mode().map_err(failed)?;
         if password.is_some() {
             // So far only we have proven that we know it.
-            let proof = read_segment(&mut stream).map_err(failed)?;
+            let proof = read_segment(&mut limited).map_err(failed)?;
             noise.read_message(&proof, &mut vec![0u8; proof.len()]).map_err(|_| WRONG_PASSWORD.to_string())?;
         }
-        Ok(Channel::finish(stream, noise, remote_key, timeouts))
+        Ok(Channel::finish(stream, noise, remote_key, timeouts, false))
     }
 
     /// Opens a channel on a connection somebody made to us. With `password`, they must
     /// prove that they know it.
     pub fn accept(mut stream: impl Wire + 'static, secret: &SecretKey, password: Option<&JoinPassword>) -> Result<Channel, String> {
-        let timeouts = begin_handshake(&mut stream);
+        let timeouts = stream.timeouts();
+        let mut limited = Limited::new(&mut stream);
         let mut hs = builder(secret, password)?.build_responder().map_err(failed)?;
-        receive(&mut stream, &mut hs, password)?;
-        send(&mut stream, &mut hs)?;
-        receive(&mut stream, &mut hs, password)?;
+        let mut first = read_segment(&mut limited).map_err(failed)?;
+        let passed_along = first == PASSED_ALONG;
+        if passed_along { first = read_segment(&mut limited).map_err(failed)?; }
+        understand(&mut limited, &mut hs, &first, password)?;
+        send(&mut limited, &mut hs)?;
+        let second = read_segment(&mut limited).map_err(failed)?;
+        understand(&mut limited, &mut hs, &second, password)?;
         let remote_key = proven_key(&hs)?;
         let mut noise = hs.into_transport_mode().map_err(failed)?;
         if password.is_some() {
             let mut proof = [0u8; TAG_SIZE];
             noise.write_message(&[], &mut proof).map_err(failed)?;
-            write_segment(&mut stream, &proof).and_then(|_| stream.flush()).map_err(failed)?;
+            write_segment(&mut limited, &proof).and_then(|_| limited.flush()).map_err(failed)?;
         }
-        Ok(Channel::finish(stream, noise, remote_key, timeouts))
+        Ok(Channel::finish(stream, noise, remote_key, timeouts, passed_along))
     }
 
     /// The public key the other side proved it owns, in lowercase hex.
@@ -136,13 +161,19 @@ impl Channel {
         &self.remote_key
     }
 
+    /// Where the other side really is, or the relay in between.
     pub fn remote_ip(&self) -> Option<IpAddr> {
-        self.stream.remote_ip()
+        self.stream.origin().ip
     }
 
-    fn finish(mut stream: impl Wire + 'static, noise: TransportState, remote_key: String, timeouts: Timeouts) -> Channel {
+    /// Whether the node that connected to us did so for somebody else.
+    pub fn passed_along(&self) -> bool {
+        self.passed_along
+    }
+
+    fn finish(mut stream: impl Wire + 'static, noise: TransportState, remote_key: String, timeouts: Timeouts, passed_along: bool) -> Channel {
         stream.set_timeouts(timeouts);
-        Channel { stream: Box::new(stream), noise, remote_key, incoming: Incoming::default(), outgoing: Vec::new() }
+        Channel { stream: Box::new(stream), noise, remote_key, passed_along, incoming: Incoming::default(), outgoing: Vec::new() }
     }
 }
 
@@ -165,7 +196,8 @@ impl Read for Channel {
 impl Wire for Channel {
     fn timeouts(&self) -> Timeouts { self.stream.timeouts() }
     fn set_timeouts(&mut self, timeouts: Timeouts) { self.stream.set_timeouts(timeouts); }
-    fn remote_ip(&self) -> Option<IpAddr> { self.stream.remote_ip() }
+    fn origin(&self) -> Origin { self.stream.origin() }
+    fn stopper(&self) -> Stop { self.stream.stopper() }
     fn split(self: Box<Self>) -> io::Result<Ends> {
         let (reader, writer) = self.stream.split()?;
         let noise = Arc::new(Mutex::new(self.noise));
@@ -268,11 +300,33 @@ fn send_segment(
     write_segment(stream, &sealed[..n])
 }
 
-/// Shortens the timeouts for the handshake and returns the ones to restore afterwards.
-fn begin_handshake(stream: &mut impl Wire) -> Timeouts {
-    let before = stream.timeouts();
-    stream.set_timeouts((Some(HANDSHAKE_TIMEOUT), Some(HANDSHAKE_TIMEOUT)));
-    before
+/// A connection for as long as the handshake may take. A timeout alone starts again with
+/// every byte, so somebody who sends very slowly could stay for ever.
+struct Limited<'a, W> {
+    stream: &'a mut W,
+    until: Instant,
+}
+
+impl<'a, W: Wire> Limited<'a, W> {
+    fn new(stream: &'a mut W) -> Self {
+        Limited { stream, until: Instant::now() + HANDSHAKE_TIME }
+    }
+
+    fn time_left(&mut self) -> io::Result<&mut W> {
+        let left = self.until.saturating_duration_since(Instant::now());
+        if left.is_zero() { return Err(io::ErrorKind::TimedOut.into()); }
+        self.stream.set_timeouts((Some(left), Some(left)));
+        Ok(self.stream)
+    }
+}
+
+impl<W: Wire> Read for Limited<'_, W> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> { self.time_left()?.read(buf) }
+}
+
+impl<W: Wire> Write for Limited<'_, W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> { self.time_left()?.write(buf) }
+    fn flush(&mut self) -> io::Result<()> { self.time_left()?.flush() }
 }
 
 fn failed<E>(_: E) -> String {
@@ -295,15 +349,14 @@ fn proven_key(hs: &HandshakeState) -> Result<String, String> {
     hs.get_remote_static().map(hex::encode).ok_or_else(|| failed(()))
 }
 
-fn send(stream: &mut impl Wire, hs: &mut HandshakeState) -> Result<(), String> {
+fn send(stream: &mut impl Write, hs: &mut HandshakeState) -> Result<(), String> {
     let mut buf = [0u8; 256];
     let n = hs.write_message(&[], &mut buf).map_err(failed)?;
     write_segment(stream, &buf[..n]).and_then(|_| stream.flush()).map_err(failed)
 }
 
-fn receive(stream: &mut impl Wire, hs: &mut HandshakeState, password: Option<&JoinPassword>) -> Result<(), String> {
-    let message = read_segment(stream).map_err(failed)?;
-    let read = read_message(hs, &message);
+fn understand(stream: &mut impl Write, hs: &mut HandshakeState, message: &[u8], password: Option<&JoinPassword>) -> Result<(), String> {
+    let read = read_message(hs, message);
     if read.is_err() && password.is_some() {
         let _ = write_segment(stream, REFUSAL).and_then(|_| stream.flush());
     }

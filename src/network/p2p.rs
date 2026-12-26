@@ -33,8 +33,10 @@ use tokio::runtime::Runtime;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::timeout;
 use tokio_util::compat::{Compat, FuturesAsyncReadCompatExt};
+use tokio_util::sync::CancellationToken;
 
-use crate::network::channel::{Ends, Timeouts, Wire, WriteEnd};
+use crate::network::channel::{Ends, Stop, Timeouts, Wire, WriteEnd};
+use crate::network::nodes::Origin;
 
 const PROTOCOL: StreamProtocol = StreamProtocol::new("/amny/2");
 const DIAL_TIMEOUT: Duration = Duration::from_secs(5);
@@ -98,6 +100,15 @@ pub fn valid_addresses(addresses: Vec<String>) -> Vec<String> {
         .collect()
 }
 
+/// The machine that is connected to first for this address.
+pub fn first_ip(address: &str) -> Option<IpAddr> {
+    match address.parse::<Multiaddr>().ok()?.iter().next()? {
+        Protocol::Ip4(ip) => Some(ip.into()),
+        Protocol::Ip6(ip) => Some(ip.into()),
+        _ => None,
+    }
+}
+
 /// Checks a relay's address: `/ip4/<ip>/tcp/<port>/p2p/<id>`, as printed by the relay.
 pub fn parse_relay(address: &str) -> Result<Multiaddr, String> {
     let bad = || "That is not a relay address. Paste the whole line the relay printed, starting with /ip4/".to_string();
@@ -112,15 +123,18 @@ pub fn parse_relay(address: &str) -> Result<Multiaddr, String> {
 /// A libp2p stream that reads and writes like a TCP connection.
 pub struct P2pStream {
     peer: PeerId,
-    ip: Option<IpAddr>,
+    origin: Origin,
     inner: Compat<libp2p::Stream>,
     timeouts: Timeouts,
+    stop: CancellationToken,
 }
 
 impl P2pStream {
-    fn new(peer: PeerId, ip: Option<IpAddr>, stream: libp2p::Stream) -> Self {
+    fn new(peer: PeerId, link: Option<Link>, stream: libp2p::Stream) -> Self {
         let limit = Some(Duration::from_secs(60));
-        P2pStream { peer, ip, inner: stream.compat(), timeouts: (limit, limit) }
+        let direct = matches!(link, Some(Link::Direct(_)));
+        let origin = Origin { ip: link.and_then(Link::ip), relayed: (!direct).then(|| peer.to_string()) };
+        P2pStream { peer, origin, inner: stream.compat(), timeouts: (limit, limit), stop: CancellationToken::new() }
     }
 
     /// The other side's libp2p identity, which says nothing about which node it is.
@@ -129,63 +143,78 @@ impl P2pStream {
     }
 }
 
-fn wait<T>(limit: Option<Duration>, work: impl std::future::Future<Output = io::Result<T>>) -> io::Result<T> {
-    runtime().block_on(async {
+fn wait<T>(stop: &CancellationToken, limit: Option<Duration>, work: impl std::future::Future<Output = io::Result<T>>) -> io::Result<T> {
+    let limited = async {
         match limit {
             Some(d) => timeout(d, work).await.unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into())),
             None => work.await,
+        }
+    };
+    runtime().block_on(async {
+        tokio::select! {
+            biased;
+            _ = stop.cancelled() => Err(io::ErrorKind::ConnectionAborted.into()),
+            done = limited => done,
         }
     })
 }
 
 impl Read for P2pStream {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        wait(self.timeouts.0, self.inner.read(buf))
+        wait(&self.stop, self.timeouts.0, self.inner.read(buf))
     }
 }
 
 impl Write for P2pStream {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        wait(self.timeouts.1, self.inner.write(buf))
+        wait(&self.stop, self.timeouts.1, self.inner.write(buf))
     }
     fn flush(&mut self) -> io::Result<()> {
-        wait(self.timeouts.1, self.inner.flush())
+        wait(&self.stop, self.timeouts.1, self.inner.flush())
     }
 }
 
 impl Wire for P2pStream {
     fn timeouts(&self) -> Timeouts { self.timeouts }
     fn set_timeouts(&mut self, timeouts: Timeouts) { self.timeouts = timeouts; }
-    fn remote_ip(&self) -> Option<IpAddr> { self.ip }
+    fn origin(&self) -> Origin { self.origin.clone() }
+    fn stopper(&self) -> Stop {
+        let stop = self.stop.clone();
+        std::sync::Arc::new(move || stop.cancel())
+    }
     fn split(self: Box<Self>) -> io::Result<Ends> {
         let (reader, writer) = tokio::io::split(self.inner);
-        Ok((Box::new(Half { inner: reader, limit: self.timeouts.0 }), Box::new(Half { inner: writer, limit: self.timeouts.1 })))
+        Ok((
+            Box::new(Half { inner: reader, limit: self.timeouts.0, stop: self.stop.clone() }),
+            Box::new(Half { inner: writer, limit: self.timeouts.1, stop: self.stop }),
+        ))
     }
 }
 
 struct Half<T> {
     inner: T,
     limit: Option<Duration>,
+    stop: CancellationToken,
 }
 
 impl<T: AsyncRead + Unpin> Read for Half<T> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        wait(self.limit, self.inner.read(buf))
+        wait(&self.stop, self.limit, self.inner.read(buf))
     }
 }
 
 impl<T: AsyncWrite + Unpin> Write for Half<T> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        wait(self.limit, self.inner.write(buf))
+        wait(&self.stop, self.limit, self.inner.write(buf))
     }
     fn flush(&mut self) -> io::Result<()> {
-        wait(self.limit, self.inner.flush())
+        wait(&self.stop, self.limit, self.inner.flush())
     }
 }
 
 impl<T: AsyncWrite + Unpin + Send> WriteEnd for Half<T> {
     fn close(&mut self) {
-        let _ = wait(self.limit, self.inner.shutdown());
+        let _ = wait(&self.stop, self.limit, self.inner.shutdown());
     }
 }
 
@@ -333,8 +362,8 @@ impl Endpoint {
             let links = links.clone();
             tokio::spawn(async move {
                 while let Some((peer, stream)) = incoming.next().await {
-                    let ip = links.borrow().get(&peer).and_then(|link| link.ip());
-                    on_stream(P2pStream::new(peer, ip, stream));
+                    let link = links.borrow().get(&peer).copied();
+                    on_stream(P2pStream::new(peer, link, stream));
                 }
             });
         }
@@ -418,7 +447,7 @@ impl Endpoint {
                 let link = links.borrow().get(&peer).copied();
                 let mut control = self.control.clone();
                 if let Ok(Ok(stream)) = timeout(DIAL_TIMEOUT, control.open_stream(peer, PROTOCOL)).await {
-                    return Ok(P2pStream::new(peer, link.and_then(Link::ip), stream));
+                    return Ok(P2pStream::new(peer, link, stream));
                 }
                 // The connection may just have dropped. Trying again makes sense once we know.
                 let _ = timeout(Duration::from_secs(1), links.wait_for(|l| l.get(&peer).copied() != link)).await;

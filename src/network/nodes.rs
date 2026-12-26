@@ -34,6 +34,12 @@ pub struct NodeEntry {
     /// The network we reached it in or, until then, the one we heard about it from.
     #[serde(default)]
     network: String,
+    /// How far away whoever gave us these addresses is.
+    #[serde(default)]
+    pub told_from: Distance,
+    /// What it can do (see `protocol::VERSION`), once it has told us.
+    #[serde(default)]
+    pub version: Option<u32>,
     /// When it joined the list, and its place in the queue to be contacted.
     #[serde(skip)]
     joined: u64,
@@ -57,6 +63,56 @@ pub fn network_of(ip: Option<IpAddr>) -> String {
     }
 }
 
+/// How far away an address is. Someone who tells us about an address must be at least as
+/// close to it as we are. Otherwise a stranger could have us connect to machines in our own
+/// home network that they cannot reach, and learn from our reaction what is there.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum Distance {
+    #[default]
+    ThisMachine,
+    HomeNetwork,
+    Internet,
+}
+
+pub fn distance(ip: IpAddr) -> Distance {
+    let (machine, home) = match ip.to_canonical() {
+        IpAddr::V4(ip) => {
+            let [a, b, ..] = ip.octets();
+            // 100.64.0.0/10 is used by providers and by private networks such as Tailscale.
+            (a == 0 || ip.is_loopback() || a >= 224, ip.is_private() || ip.is_link_local() || (a == 100 && b & 0xC0 == 64))
+        }
+        IpAddr::V6(ip) => {
+            let first = ip.segments()[0];
+            (ip.is_loopback() || ip.is_unspecified() || ip.is_multicast(), first & 0xFE00 == 0xFC00 || first & 0xFFC0 == 0xFE80)
+        }
+    };
+    if machine { Distance::ThisMachine } else if home { Distance::HomeNetwork } else { Distance::Internet }
+}
+
+/// Where a connection comes from or goes to.
+#[derive(Debug, Clone, Default)]
+pub struct Origin {
+    /// Where the other side really is, or the relay in between.
+    pub ip: Option<IpAddr>,
+    /// The other side's libp2p identity, if we do not know its own address.
+    pub relayed: Option<String>,
+}
+
+impl Origin {
+    pub fn network(&self) -> String { network_of(self.ip) }
+
+    /// Tells apart who is in one network, or behind one relay.
+    pub fn address(&self) -> String {
+        self.relayed.clone().or(self.ip.map(|ip| ip.to_canonical().to_string())).unwrap_or_default()
+    }
+
+    /// Whoever comes through a relay can be anywhere.
+    pub fn distance(&self) -> Distance {
+        if self.relayed.is_some() { return Distance::Internet; }
+        self.ip.map_or(Distance::Internet, distance)
+    }
+}
+
 impl NodeEntry {
     pub fn new(public_key: String, ip: String, port: u16) -> Self {
         NodeEntry {
@@ -68,6 +124,8 @@ impl NodeEntry {
             failures: 0,
             checked: false,
             network: String::new(),
+            told_from: Distance::ThisMachine,
+            version: None,
             joined: 0,
             turn: 0,
         }
@@ -89,6 +147,16 @@ impl NodeEntry {
 
     pub fn with_p2p(mut self, addresses: Vec<String>) -> Self {
         self.p2p = valid_addresses(addresses);
+        self
+    }
+
+    pub fn told_by(mut self, distance: Distance) -> Self {
+        self.told_from = distance;
+        self
+    }
+
+    pub fn with_version(mut self, version: u32) -> Self {
+        self.version = Some(version);
         self
     }
 
@@ -257,7 +325,8 @@ impl NodeTable {
     /// If a peer sends its IP as loopback (127.0.0.1) and the connection didn't come 
     /// from loopback, we replace it with the host that told us about it.
     /// `via_host` is empty if we heard this over libp2p. Then such an IP is dropped.
-    pub fn merge_wire_peers(&mut self, peers: Vec<PeerWire>, via_host: &str) {
+    /// `distance` is how far away that node is.
+    pub fn merge_wire_peers(&mut self, peers: Vec<PeerWire>, via_host: &str, distance: Distance) {
         let via_loopback = via_host.eq_ignore_ascii_case("localhost") 
             || via_host == "127.0.0.1" 
             || via_host == "::1";
@@ -270,12 +339,16 @@ impl NodeTable {
             } else {
                 p.ip
             };
-            self.learn(NodeEntry::new(p.public_key, ip_str, p.port).with_p2p(p.p2p).reached_at(told_from));
+            self.learn(NodeEntry::new(p.public_key, ip_str, p.port).with_p2p(p.p2p).reached_at(told_from).told_by(distance));
         }
     }
 
     pub fn get(&self, key: &str) -> Option<NodeEntry> {
         self.nodes.get(key).cloned()
+    }
+
+    pub fn set_version(&mut self, key: &str, version: Option<u32>) {
+        if let Some(e) = self.nodes.get_mut(key) { e.version = version; }
     }
 
     pub fn mark_failed(&mut self, key: &str) {
@@ -354,7 +427,7 @@ mod tests {
     fn loopback_peers_are_rewritten_to_the_host_that_told_us() {
         let mut t = NodeTable::new(&key(1));
         let peers = vec![PeerWire { public_key: key(2), ip: "127.0.0.1".into(), port: 7778, p2p: vec![] }];
-        t.merge_wire_peers(peers, "192.168.100.66");
+        t.merge_wire_peers(peers, "192.168.100.66", Distance::HomeNetwork);
         let e = t.entries();
         assert_eq!(e.len(), 1);
         assert_eq!(e[0].ip, "192.168.100.66");
@@ -365,7 +438,7 @@ mod tests {
     fn loopback_stays_loopback_when_told_by_a_loopback_host() {
         let mut t = NodeTable::new(&key(1));
         let peers = vec![PeerWire { public_key: key(2), ip: "127.0.0.1".into(), port: 7778, p2p: vec![] }];
-        t.merge_wire_peers(peers, "127.0.0.1");
+        t.merge_wire_peers(peers, "127.0.0.1", Distance::ThisMachine);
         assert_eq!(t.entries()[0].ip, "127.0.0.1");
     }
 
@@ -374,7 +447,7 @@ mod tests {
         let mut t = NodeTable::new(&key(1));
         t.upsert_direct(NodeEntry::new(key(2), "10.0.0.5".into(), 7777));
         let liar = vec![PeerWire { public_key: key(2), ip: "6.6.6.6".into(), port: 1, p2p: vec![] }];
-        t.merge_wire_peers(liar, "10.0.0.9");
+        t.merge_wire_peers(liar, "10.0.0.9", Distance::HomeNetwork);
         assert_eq!(t.entries()[0].ip, "10.0.0.5");
     }
 
@@ -425,13 +498,13 @@ mod tests {
     fn nodes_we_only_heard_of_are_not_used_or_passed_on_and_take_no_room() {
         let mut t = NodeTable::new(&key(1));
         let wire = |n: usize| PeerWire { public_key: numbered(n).public_key, ip: "10.0.0.1".into(), port: 1, p2p: vec![] };
-        for n in 0..1000 { t.merge_wire_peers(vec![wire(n)], "6.6.6.6"); }
+        for n in 0..1000 { t.merge_wire_peers(vec![wire(n)], "6.6.6.6", Distance::Internet); }
         assert_eq!((t.count(), t.entries().len()), (0, MAX_UNCHECKED));
         assert_eq!(t.ranked(&key(9)).len(), 1);
         assert!(t.wire_entries("").is_empty());
 
         // Somebody else's tip is still heard, and one who reaches us from there too.
-        t.merge_wire_peers(vec![wire(2000)], "7.7.7.7");
+        t.merge_wire_peers(vec![wire(2000)], "7.7.7.7", Distance::Internet);
         assert!(t.get(&numbered(2000).public_key).is_some());
         assert!(t.upsert_unchecked(numbered(2001), ip("8.8.8.8"), false));
         for n in 0..MAX_NODES { assert!(t.upsert_direct(numbered(n + 3000))); }
@@ -455,6 +528,21 @@ mod tests {
         assert_ne!(network_of(ip("203.0.113.7")), network_of(ip("203.0.114.7")));
         assert_eq!(network_of(ip("2001:db8:1:2::1")), network_of(ip("2001:db8:1:ff::9")));
         assert_ne!(network_of(ip("2001:db8:1::1")), network_of(ip("2001:db8:2::1")));
+    }
+
+    #[test]
+    fn addresses_are_told_apart_by_how_far_away_they_are() {
+        let of = |list: &[&str]| list.iter().map(|s| distance(s.parse().unwrap())).collect::<Vec<_>>();
+        for (expected, list) in [
+            (Distance::ThisMachine, &["127.0.0.1", "127.9.9.9", "0.0.0.0", "::1", "::", "::ffff:127.0.0.1", "224.0.0.1", "255.255.255.255", "ff02::1"][..]),
+            (Distance::HomeNetwork, &["192.168.1.1", "10.1.2.3", "172.16.0.1", "172.31.255.1", "169.254.1.1", "100.64.0.1", "100.127.1.1", "fd12::1", "fe80::1", "::ffff:10.0.0.1"][..]),
+            (Distance::Internet, &["8.8.8.8", "172.32.0.1", "100.128.0.1", "100.63.0.1", "192.169.0.1", "2001:db8::1", "::ffff:8.8.8.8"][..]),
+        ] {
+            assert_eq!(of(list), vec![expected; list.len()], "{:?}", list);
+        }
+        assert!(Distance::ThisMachine < Distance::HomeNetwork && Distance::HomeNetwork < Distance::Internet);
+        let relayed = Origin { ip: Some("127.0.0.1".parse().unwrap()), relayed: Some("x".into()) };
+        assert_eq!((relayed.distance(), Origin::default().distance()), (Distance::Internet, Distance::Internet));
     }
 
     #[test]

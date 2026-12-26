@@ -330,7 +330,7 @@ fn run() -> Result<(), String> {
                         } else {
                             println!("{} can collect it even if this node goes offline.", contact.name);
                         }
-                        if let Some(note) = address_note(r.seen_by) { println!("{}", note); }
+                        if let Some(note) = address_note(r.seen_by, r.middle_holds) { println!("{}", note); }
                     }
                     Err(e) => println!("Error: {}", e),
                 }
@@ -368,7 +368,7 @@ fn run() -> Result<(), String> {
                                 println!("Warning: {}", e);
                             }
                             println!("Saved {} ({} bytes) to {}", r.filename, r.bytes, r.saved_to.display());
-                            if let Some(note) = address_note(r.seen_by) { println!("{}", note); }
+                            if let Some(note) = address_note(r.seen_by, r.middle_holds) { println!("{}", note); }
                             name_override = None;
                             count += 1;
                         }
