@@ -24,7 +24,7 @@ Compared to existing tools:
 * **vs. IPFS:** IPFS is public by default. Anyone with the hash can download the file. AMNY is private by default; only the shared secret can locate the fragments.
 
 ## Status: Proof of Concept
-AMNY is currently in active development. The core cryptographic protocol is fully implemented and passes 81 automated tests, including adversarial security reviews. 
+AMNY is currently in active development. The core cryptographic protocol is fully implemented and passes 93 automated tests, including adversarial security reviews. 
 
 **What works:**
 * X25519 key exchange (via libsodium)
@@ -36,6 +36,7 @@ AMNY is currently in active development. The core cryptographic protocol is full
 * Authenticated, encrypted connections between nodes (Noise XX)
 * Connections through home routers (libp2p hole punching, with a relay as backup)
 * Join passwords to keep strangers out of your network
+* Hidden IP addresses (other nodes pass your pieces along, so the ones storing them cannot see where they come from)
 * Flood protection (made-up nodes cannot crowd out real ones)
 * Recovery from dropped connections and interrupted sends
 
@@ -66,6 +67,13 @@ By default, anyone who can reach your node can join. With a join password, only 
 * Nodes with and without the password cannot reach each other. Set it when no files are on their way.
 * Anyone who knows the password can join and pass it on. To shut someone out, create a new one and give it to everyone else.
 * Use a created password. One you make up yourself is easier to guess.
+
+## Hiding Your IP Address
+The nodes storing your file do not see which IP address is behind it. Your node reaches them through another node, and that is the only one they see. This happens by itself if at least 2 other nodes are online. With fewer, your node connects directly and tells you.
+
+* The node in between sees your IP address and which nodes you use, but not what you send or collect.
+* Nodes that work together, or compare exact times, could still find out who a file belongs to. The more nodes in your network, the harder that gets.
+* It has a price: about twice the traffic, and collecting files takes longer.
 
 ## Connecting Through Home Routers
 Nodes on the same network, or with an open port, need nothing extra. For nodes behind home routers, one person runs a relay on a machine with a public IP address and TCP port 4001 open:

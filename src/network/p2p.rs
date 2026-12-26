@@ -28,13 +28,13 @@ use std::net::{IpAddr, Ipv4Addr, UdpSocket};
 use std::num::NonZeroU32;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::runtime::Runtime;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::timeout;
 use tokio_util::compat::{Compat, FuturesAsyncReadCompatExt};
 
-use crate::network::channel::{Timeouts, Wire};
+use crate::network::channel::{Ends, Timeouts, Wire, WriteEnd};
 
 const PROTOCOL: StreamProtocol = StreamProtocol::new("/amny/2");
 const DIAL_TIMEOUT: Duration = Duration::from_secs(5);
@@ -157,6 +157,36 @@ impl Wire for P2pStream {
     fn timeouts(&self) -> Timeouts { self.timeouts }
     fn set_timeouts(&mut self, timeouts: Timeouts) { self.timeouts = timeouts; }
     fn remote_ip(&self) -> Option<IpAddr> { self.ip }
+    fn split(self: Box<Self>) -> io::Result<Ends> {
+        let (reader, writer) = tokio::io::split(self.inner);
+        Ok((Box::new(Half { inner: reader, limit: self.timeouts.0 }), Box::new(Half { inner: writer, limit: self.timeouts.1 })))
+    }
+}
+
+struct Half<T> {
+    inner: T,
+    limit: Option<Duration>,
+}
+
+impl<T: AsyncRead + Unpin> Read for Half<T> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        wait(self.limit, self.inner.read(buf))
+    }
+}
+
+impl<T: AsyncWrite + Unpin> Write for Half<T> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        wait(self.limit, self.inner.write(buf))
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        wait(self.limit, self.inner.flush())
+    }
+}
+
+impl<T: AsyncWrite + Unpin + Send> WriteEnd for Half<T> {
+    fn close(&mut self) {
+        let _ = wait(self.limit, self.inner.shutdown());
+    }
 }
 
 /// A node's two libp2p identities.

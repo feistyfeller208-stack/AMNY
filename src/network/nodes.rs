@@ -83,6 +83,10 @@ impl NodeEntry {
         (&self.ip, self.port, &self.p2p) == (&other.ip, other.port, &other.p2p)
     }
 
+    pub fn same_network(&self, other: &NodeEntry) -> bool {
+        self.network == other.network
+    }
+
     pub fn with_p2p(mut self, addresses: Vec<String>) -> Self {
         self.p2p = valid_addresses(addresses);
         self

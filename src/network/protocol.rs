@@ -43,6 +43,9 @@ pub enum Message {
         position: String,
         token: [u8; 32],
     },
+    /// Asks a node to connect us to another one. After its Ack, everything on this channel
+    /// goes there and back.
+    Forward { to: String },
     Ack,
     Error { message: String },
 }

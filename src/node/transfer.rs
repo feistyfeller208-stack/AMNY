@@ -93,11 +93,13 @@ fn unique_path(dir: &Path, name: &str) -> PathBuf {
 pub struct SendReport {
     pub file_id: String, pub chunks: u32, pub fragments: usize, pub bytes: u64,
     pub min_replicas: usize, pub min_remote_replicas: usize,
+    /// How many nodes saw our IP address while storing it.
+    pub seen_by: usize,
 }
 
 fn place_fragment(node: &Node, pool: &mut Pool, position: &str, frag: &Fragment) -> Result<(usize, usize), String> {
     let mut total = 0; let mut remote = 0; let mut last_err = "no node was reachable".to_string();
-    for holder in node.ranked(position) {
+    for holder in pool.middle_last(node, node.ranked(position)) {
         if total >= REPLICAS { break; }
         match node.put_at(pool, &holder, position, frag) {
             Ok(()) => {
@@ -292,11 +294,14 @@ fn place_file(
 
     Ok(SendReport {
         file_id, chunks: total_chunks, fragments, bytes: size, min_replicas, min_remote_replicas: min_remote,
+        seen_by: pool.seen_by(),
     })
 }
 
 pub struct ReceiveReport {
     pub saved_to: PathBuf, pub filename: String, pub bytes: u64, pub sequence: u64,
+    /// How many nodes saw our IP address while we collected it.
+    pub seen_by: usize,
 }
 
 pub enum Received {
@@ -330,7 +335,7 @@ fn fetch_chunk(
         let position = derive_position(shared, file_id, chunk_index, fragment_index);
         
         // Try each holder in order of distance until one gives us a valid fragment
-        for holder in holders_to_ask(node, &position) {
+        for holder in pool.middle_last(node, holders_to_ask(node, &position)) {
             if let Ok(Some(frag)) = node.get_at(pool, &holder, &position) {
                 
                 // N8 Fix: Test the data BEFORE accepting it.
@@ -424,7 +429,9 @@ pub fn receive_next(
 
         remove_chunks(node, &mut pool, shared.as_bytes(), &file_id, 0..total);
 
-        return Ok(Received::File(ReceiveReport { saved_to: final_path, filename: name, bytes, sequence }));
+        return Ok(Received::File(ReceiveReport {
+            saved_to: final_path, filename: name, bytes, sequence, seen_by: pool.seen_by(),
+        }));
     }
     Ok(Received::Nothing { unreachable: pool.unreachable() })
 }

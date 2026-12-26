@@ -1,8 +1,10 @@
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sodiumoxide::crypto::box_::SecretKey;
+use std::collections::hash_map::RandomState;
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::hash::BuildHasher;
 use std::io::{Read, Write};
 use std::net::{IpAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::path::PathBuf;
@@ -18,6 +20,7 @@ use crate::network::nodes::{network_of, Holder, NodeEntry, NodeTable};
 use crate::network::p2p::{parse_relay, Endpoint, P2p};
 use crate::network::password::JoinPassword;
 use crate::network::protocol::{read_frame, write_frame, Message};
+use crate::node::forward::{pipe, Slots};
 
 pub const DEFAULT_PORT: u16 = 7777;
 pub const DEFAULT_MAX_STORE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
@@ -297,14 +300,41 @@ fn parse_advertised(addr: &str, default_port: u16) -> Result<(String, u16), Stri
     Ok((host, port))
 }
 
+/// How many nodes we ask to connect us to one that they say they cannot reach.
+const MAX_REFUSALS: usize = 2;
+
+/// Our connections to the nodes that hold fragments, for one transfer. They go through
+/// another node, so that the holders do not see our IP address.
+#[derive(Default)]
 pub struct Pool {
-    conns: HashMap<String, Channel>,
+    conns: HashMap<String, Conn>,
     dead: HashSet<String>,
+    /// Nodes that cannot pass our connections along.
+    no_middle: HashSet<String>,
+    /// How often a connection through a node did not work out. It may be lying to us.
+    doubts: HashMap<String, usize>,
+    /// Nodes that could not reach a holder that seemed fine to us.
+    refused: HashSet<String>,
+    /// Holders that we had to connect to ourselves.
+    direct: HashSet<String>,
+}
+
+struct Conn {
+    channel: Channel,
+    /// The node in between.
+    via: Option<String>,
+}
+
+enum Refusal {
+    /// The node does pass connections along, but not this one.
+    Unreachable(String),
+    /// It is offline, or an older version.
+    NoMiddle,
 }
 
 impl Pool {
     pub fn new() -> Self {
-        Pool { conns: HashMap::new(), dead: HashSet::new() }
+        Pool::default()
     }
 
     /// The keys of the nodes that did not answer.
@@ -312,6 +342,81 @@ impl Pool {
         let mut keys: Vec<String> = self.dead.iter().cloned().collect();
         keys.sort();
         keys
+    }
+
+    /// How many holders saw our IP address, because no other node could pass us along.
+    pub fn seen_by(&self) -> usize { self.direct.len() }
+
+    /// The node in between goes last. It sees our address, so with enough other nodes it
+    /// should not hold any of the fragments.
+    pub fn middle_last(&mut self, node: &Node, mut holders: Vec<Holder>) -> Vec<Holder> {
+        let Some(first) = self.middles(node, None).into_iter().next() else { return holders };
+        holders.sort_by_key(|h| matches!(h, Holder::Remote(e) if e.public_key == first.public_key));
+        holders
+    }
+
+    /// The nodes that could connect us to `to`, best first.
+    fn middles(&self, node: &Node, to: Option<&NodeEntry>) -> Vec<NodeEntry> {
+        let mut nodes = node.known_nodes();
+        let kept = node.middles();
+        nodes.retain(|e| e.checked && !self.no_middle.contains(&e.public_key) && to.is_none_or(|to| to.public_key != e.public_key));
+        nodes.sort_by_cached_key(|e| (
+            // Two nodes in one network may well belong to the same person.
+            to.is_some_and(|to| to.same_network(e)),
+            kept.iter().position(|k| *k == e.public_key).unwrap_or(usize::MAX),
+            self.doubts.get(&e.public_key).copied().unwrap_or(0),
+            e.failures,
+            // Otherwise the relay would have to carry everything twice.
+            node.p2p().is_some_and(|p2p| p2p.home.is_direct(&e.p2p) == Some(false)),
+            // Any order will do, but always the same one, so that few nodes see our address.
+            node.middle_order.hash_one(&e.public_key),
+        ));
+        nodes
+    }
+
+    /// Connects to a holder through another node. We only go there ourselves if there is
+    /// no node to ask, not if one says that it cannot reach the holder: a holder could
+    /// arrange that to see who we are.
+    fn connect(&mut self, node: &Node, e: &NodeEntry) -> Result<Conn, String> {
+        let working: HashSet<String> = self.conns.values().filter_map(|c| c.via.clone()).collect();
+        let mut refusals: Vec<(String, String)> = Vec::new();
+        for middle in self.middles(node, Some(e)) {
+            match node.connect_through(&middle, e) {
+                Ok(channel) => {
+                    node.keep_middle(&middle.public_key);
+                    // So the others were wrong. Unless they do work for other holders, that is no accident.
+                    for (key, _) in refusals {
+                        if !working.contains(&key) { self.doubt(node, key); }
+                    }
+                    return Ok(Conn { channel, via: Some(middle.public_key) });
+                }
+                Err(Refusal::NoMiddle) => {
+                    node.drop_middle(&middle.public_key);
+                    self.no_middle.insert(middle.public_key);
+                }
+                Err(Refusal::Unreachable(why)) => refusals.push((middle.public_key, why)),
+            }
+            if refusals.len() == MAX_REFUSALS { break; }
+        }
+        if let Some((_, why)) = refusals.last().cloned() {
+            // The holder is probably offline. But if we have not noticed that ourselves, it
+            // happens twice, and nothing has worked through these nodes yet, it may be them.
+            if working.is_empty() && e.failures == 0 {
+                for (key, _) in refusals {
+                    if !self.refused.insert(key.clone()) { self.doubt(node, key); }
+                }
+            }
+            return Err(why);
+        }
+        let channel = node.connect_to(e)?;
+        self.direct.insert(e.public_key.clone());
+        Ok(Conn { channel, via: None })
+    }
+
+    /// Asks others first from now on.
+    fn doubt(&mut self, node: &Node, middle: String) {
+        node.drop_middle(&middle);
+        *self.doubts.entry(middle).or_default() += 1;
     }
 
     pub fn request(
@@ -328,7 +433,7 @@ impl Pool {
         let mut last_err = "Request failed".to_string();
         for _ in 0..2 {
             if !self.conns.contains_key(&key) {
-                match node.connect_to(e) {
+                match self.connect(node, e) {
                     Ok(c) => { self.conns.insert(key.clone(), c); }
                     Err(err) => {
                         self.dead.insert(key);
@@ -336,11 +441,11 @@ impl Pool {
                     }
                 }
             }
-            let channel = self.conns.get_mut(&key).unwrap();
+            let channel = &mut self.conns.get_mut(&key).unwrap().channel;
             match write_frame(channel, msg, body).and_then(|_| read_frame(channel)) {
                 Ok(r) => return Ok(r),
                 Err(err) => {
-                    self.conns.remove(&key);
+                    if let Some(middle) = self.conns.remove(&key).and_then(|c| c.via) { self.doubt(node, middle); }
                     last_err = err;
                 }
             }
@@ -362,6 +467,12 @@ pub struct Node {
     p2p: OnceLock<P2p>,
     /// The networks of the nodes being tried right now.
     checks: Mutex<Vec<String>>,
+    /// For the connections we pass along.
+    forwards: Slots,
+    /// The nodes that pass ours along, the one to ask first in front. Each of them sees
+    /// our IP address, so we keep to the same few as long as they work.
+    middles: Mutex<Vec<String>>,
+    middle_order: RandomState,
     /// None if everyone may join.
     password: RwLock<Option<Arc<JoinPassword>>>,
     /// The last node that turned out to be in another network, and what is wrong.
@@ -398,6 +509,9 @@ impl Node {
             advertised_addr: Mutex::new(settings.advertised_addr),
             p2p: OnceLock::new(),
             checks: Mutex::new(Vec::new()),
+            forwards: Slots::default(),
+            middles: Mutex::new(Vec::new()),
+            middle_order: RandomState::new(),
             password: RwLock::new(password.map(Arc::new)),
             password_problem: Mutex::new(None),
             shutdown: AtomicBool::new(false),
@@ -558,6 +672,45 @@ impl Node {
     /// that hold fragments which key stores or collects them.
     fn connect_to(&self, e: &NodeEntry) -> Result<Channel, String> {
         self.connect_from(|p2p| &p2p.away, e)
+    }
+
+    /// The keys of the nodes that pass our connections along.
+    pub fn middles(&self) -> Vec<String> { self.middles.lock().unwrap().clone() }
+
+    fn keep_middle(&self, key: &str) {
+        let mut middles = self.middles.lock().unwrap();
+        if !middles.iter().any(|k| k == key) { middles.push(key.to_string()); }
+    }
+
+    fn drop_middle(&self, key: &str) {
+        self.middles.lock().unwrap().retain(|k| k != key);
+    }
+
+    /// The same, through `middle`. It learns where we connect to, but not what for.
+    fn connect_through(&self, middle: &NodeEntry, e: &NodeEntry) -> Result<Channel, Refusal> {
+        let mut channel = self.connect_to(middle).map_err(|_| Refusal::NoMiddle)?;
+        let asked = write_frame(&mut channel, &Message::Forward { to: e.public_key.clone() }, &[])
+            .and_then(|_| read_frame(&mut channel));
+        match asked {
+            Ok((Message::Ack, _)) => Channel::connect(channel, &KeyPair::generate().secret, Some(&e.public_key), self.password().as_deref())
+                .map_err(Refusal::Unreachable),
+            Ok((Message::Error { message }, _)) => Err(Refusal::Unreachable(message)),
+            _ => Err(Refusal::NoMiddle),
+        }
+    }
+
+    /// Opens a connection for somebody else, but only to a node that we use ourselves.
+    /// Otherwise anyone could reach any address on the internet, or in our home, through us.
+    ///
+    /// It comes from our lasting identity. The one that stores fragments must stay unknown.
+    fn open_for_other(&self, key: &str) -> Result<Box<dyn Wire>, String> {
+        let unreachable = || "No other node can reach it right now".to_string();
+        let e = self.table.lock().unwrap().get(&key.to_lowercase()).filter(|e| e.checked && e.failures == 0).ok_or_else(unreachable)?;
+        if let Some(stream) = self.p2p().and_then(|p2p| p2p.home.open(&e.p2p).ok()) {
+            return Ok(Box::new(stream));
+        }
+        if !e.has_direct_address() { return Err(unreachable()); }
+        Ok(Box::new(dial(&e.ip, e.port, 3).map_err(|_| unreachable())?))
     }
 
     /// Connects to a node that has introduced itself, to see if it is where it says.
@@ -886,7 +1039,23 @@ fn handle_connection(node: Arc<Node>, mut stream: impl Wire + 'static, peer_ip: 
             Err(_) => break,
         };
         // It got in under a password that no longer counts.
-        if password.as_ref().map(Arc::as_ptr) != node.password().as_ref().map(Arc::as_ptr) { break; }
+        let still_in = || password.as_ref().map(Arc::as_ptr) == node.password().as_ref().map(Arc::as_ptr);
+        if !still_in() { break; }
+        if let Message::Forward { to } = &msg {
+            let slot = node.forwards.take();
+            let opened = if slot.is_some() { node.open_for_other(to) } else { Err("This node is busy".to_string()) };
+            let reply = match &opened {
+                Ok(_) => Message::Ack,
+                Err(message) => Message::Error { message: message.clone() },
+            };
+            if write_frame(&mut channel, &reply, &[]).is_err() { break; }
+            if let Ok(mut other) = opened {
+                other.set_timeouts(channel.timeouts());
+                let _ = pipe(Box::new(channel), other, still_in);
+                break;
+            }
+            continue;
+        }
         let (reply, reply_body) = node.handle(msg, body, peer_ip, from, &peer_key);
         if write_frame(&mut channel, &reply, &reply_body).is_err() {
             break;

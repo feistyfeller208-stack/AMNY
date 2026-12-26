@@ -11,7 +11,7 @@ use amny::network::channel::{HAS_NO_PASSWORD, NEEDS_PASSWORD, WRONG_PASSWORD};
 use amny::network::p2p::local_ip;
 use amny::network::password::JoinPassword;
 use amny::node::disk::free_space;
-use amny::node::explain::{key_note, nothing_found, offline_note};
+use amny::node::explain::{address_note, key_note, nothing_found, offline_note};
 use amny::node::runtime::{Node, DEFAULT_PORT};
 use amny::node::transfer::{receive_next, send_next, Received, Sequences};
 
@@ -330,6 +330,7 @@ fn run() -> Result<(), String> {
                         } else {
                             println!("{} can collect it even if this node goes offline.", contact.name);
                         }
+                        if let Some(note) = address_note(r.seen_by) { println!("{}", note); }
                     }
                     Err(e) => println!("Error: {}", e),
                 }
@@ -367,6 +368,7 @@ fn run() -> Result<(), String> {
                                 println!("Warning: {}", e);
                             }
                             println!("Saved {} ({} bytes) to {}", r.filename, r.bytes, r.saved_to.display());
+                            if let Some(note) = address_note(r.seen_by) { println!("{}", note); }
                             name_override = None;
                             count += 1;
                         }

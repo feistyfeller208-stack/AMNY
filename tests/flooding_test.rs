@@ -109,11 +109,13 @@ fn made_up_nodes_get_no_place_in_the_list() {
     assert_eq!(peers.into_iter().map(|p| p.public_key).collect::<Vec<_>>(), vec![bad_key]);
 
     // An honest node still gets in, and uses only what is there.
-    let b = spawn("mb");
-    b.node.join(&address(&a)).unwrap();
-    assert!(used(&a).contains(&b.keys.public_key_hex()));
-    assert_eq!(used(&b).len(), 2);
-    assert_eq!(send(&b), 2);
+    let [b, c] = [spawn("mb"), spawn("mc")];
+    for t in [&c, &b] {
+        t.node.join(&address(&a)).unwrap();
+        assert!(used(&a).contains(&t.keys.public_key_hex()));
+    }
+    assert_eq!(used(&b).len(), 3);
+    assert!(send(&b) >= 2);
 }
 
 #[test]

@@ -34,6 +34,14 @@ pub fn offline_note(unreachable: &[String], known: usize) -> Option<String> {
     ))
 }
 
+/// `seen_by` is how many nodes we had to connect to ourselves for a transfer.
+pub fn address_note(seen_by: usize) -> Option<String> {
+    (seen_by > 0).then(|| format!(
+        "Note: {seen_by} of the nodes that keep the pieces saw your IP address, because no other node\n\
+         could pass them along. That takes at least 2 other nodes that are online and up to date."
+    ))
+}
+
 pub fn nothing_found(name: &str, key: &str, my_key: &str, known: &[NodeEntry], unreachable: &[String]) -> String {
     let used = known.iter().filter(|e| e.checked).count();
     let mut lines = vec![format!("Nothing from {name} yet.")];

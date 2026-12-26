@@ -13,7 +13,8 @@
 use sodiumoxide::crypto::box_::SecretKey;
 use snow::{Builder, HandshakeState, TransportState};
 use std::io::{self, Read, Write};
-use std::net::{IpAddr, TcpStream};
+use std::net::{IpAddr, Shutdown, TcpStream};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::network::password::JoinPassword;
@@ -39,12 +40,23 @@ pub fn is_password_problem(error: &str) -> bool {
 /// Read and write timeouts.
 pub type Timeouts = (Option<Duration>, Option<Duration>);
 
-/// What a channel can run over: a TCP connection or a libp2p stream.
+/// The sending half of a connection.
+pub trait WriteEnd: Write + Send {
+    /// Lets the other side know that nothing more will come.
+    fn close(&mut self);
+}
+
+/// Both halves of a connection, for use at the same time.
+pub type Ends = (Box<dyn Read + Send>, Box<dyn WriteEnd>);
+
+/// What a channel can run over: a TCP connection, a libp2p stream, or a channel to a node
+/// that passes everything along.
 pub trait Wire: Read + Write + Send {
     fn timeouts(&self) -> Timeouts;
     fn set_timeouts(&mut self, timeouts: Timeouts);
     /// Where the other side really is, or the relay in between.
     fn remote_ip(&self) -> Option<IpAddr>;
+    fn split(self: Box<Self>) -> io::Result<Ends>;
 }
 
 impl Wire for TcpStream {
@@ -56,14 +68,18 @@ impl Wire for TcpStream {
         self.set_write_timeout(timeouts.1).ok();
     }
     fn remote_ip(&self) -> Option<IpAddr> { self.peer_addr().ok().map(|a| a.ip()) }
+    fn split(self: Box<Self>) -> io::Result<Ends> { Ok((Box::new(self.try_clone()?), self)) }
+}
+
+impl WriteEnd for TcpStream {
+    fn close(&mut self) { self.shutdown(Shutdown::Write).ok(); }
 }
 
 pub struct Channel {
     stream: Box<dyn Wire>,
     noise: TransportState,
     remote_key: String,
-    incoming: Vec<u8>,
-    read_pos: usize,
+    incoming: Incoming,
     outgoing: Vec<u8>,
 }
 
@@ -126,50 +142,130 @@ impl Channel {
 
     fn finish(mut stream: impl Wire + 'static, noise: TransportState, remote_key: String, timeouts: Timeouts) -> Channel {
         stream.set_timeouts(timeouts);
-        Channel { stream: Box::new(stream), noise, remote_key, incoming: Vec::new(), read_pos: 0, outgoing: Vec::new() }
-    }
-
-    fn send_segment(&mut self) -> io::Result<()> {
-        let mut sealed = vec![0u8; self.outgoing.len() + TAG_SIZE];
-        let n = self.noise.write_message(&self.outgoing, &mut sealed).map_err(io::Error::other)?;
-        self.outgoing.clear();
-        write_segment(&mut *self.stream, &sealed[..n])
+        Channel { stream: Box::new(stream), noise, remote_key, incoming: Incoming::default(), outgoing: Vec::new() }
     }
 }
 
 impl Write for Channel {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        let limit = MAX_SEGMENT - TAG_SIZE;
-        let n = buf.len().min(limit - self.outgoing.len());
-        self.outgoing.extend_from_slice(&buf[..n]);
-        if self.outgoing.len() == limit {
-            self.send_segment()?;
-        }
-        Ok(n)
+        write_sealed(&mut *self.stream, &mut self.outgoing, buf, |data, out| self.noise.write_message(data, out))
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        if !self.outgoing.is_empty() {
-            self.send_segment()?;
-        }
-        self.stream.flush()
+        flush_sealed(&mut *self.stream, &mut self.outgoing, |data, out| self.noise.write_message(data, out))
     }
 }
 
 impl Read for Channel {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        if self.read_pos == self.incoming.len() {
-            let sealed = read_segment(&mut *self.stream)?;
-            self.incoming.resize(sealed.len(), 0);
-            let n = self.noise.read_message(&sealed, &mut self.incoming).map_err(io::Error::other)?;
-            self.incoming.truncate(n);
-            self.read_pos = 0;
+        self.incoming.read(&mut *self.stream, buf, |data, out| self.noise.read_message(data, out))
+    }
+}
+
+impl Wire for Channel {
+    fn timeouts(&self) -> Timeouts { self.stream.timeouts() }
+    fn set_timeouts(&mut self, timeouts: Timeouts) { self.stream.set_timeouts(timeouts); }
+    fn remote_ip(&self) -> Option<IpAddr> { self.stream.remote_ip() }
+    fn split(self: Box<Self>) -> io::Result<Ends> {
+        let (reader, writer) = self.stream.split()?;
+        let noise = Arc::new(Mutex::new(self.noise));
+        Ok((
+            Box::new(ChannelReader { stream: reader, noise: Arc::clone(&noise), incoming: self.incoming }),
+            Box::new(ChannelWriter { stream: writer, noise, outgoing: self.outgoing }),
+        ))
+    }
+}
+
+struct ChannelReader {
+    stream: Box<dyn Read + Send>,
+    noise: Arc<Mutex<TransportState>>,
+    incoming: Incoming,
+}
+
+struct ChannelWriter {
+    stream: Box<dyn WriteEnd>,
+    noise: Arc<Mutex<TransportState>>,
+    outgoing: Vec<u8>,
+}
+
+// The lock is only held to encrypt or decrypt, never while waiting for the other side.
+impl Read for ChannelReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.incoming.read(&mut *self.stream, buf, |data, out| self.noise.lock().unwrap().read_message(data, out))
+    }
+}
+
+impl Write for ChannelWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        write_sealed(&mut *self.stream, &mut self.outgoing, buf, |data, out| self.noise.lock().unwrap().write_message(data, out))
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        flush_sealed(&mut *self.stream, &mut self.outgoing, |data, out| self.noise.lock().unwrap().write_message(data, out))
+    }
+}
+
+impl WriteEnd for ChannelWriter {
+    fn close(&mut self) { self.stream.close(); }
+}
+
+/// What has been decrypted but not read yet.
+#[derive(Default)]
+struct Incoming {
+    data: Vec<u8>,
+    pos: usize,
+}
+
+impl Incoming {
+    fn read(
+        &mut self, stream: &mut (impl Read + ?Sized), buf: &mut [u8],
+        open: impl FnOnce(&[u8], &mut [u8]) -> Result<usize, snow::Error>,
+    ) -> io::Result<usize> {
+        if self.pos == self.data.len() {
+            let sealed = read_segment(stream)?;
+            self.data.resize(sealed.len(), 0);
+            let n = open(&sealed, &mut self.data).map_err(io::Error::other)?;
+            self.data.truncate(n);
+            self.pos = 0;
         }
-        let n = buf.len().min(self.incoming.len() - self.read_pos);
-        buf[..n].copy_from_slice(&self.incoming[self.read_pos..self.read_pos + n]);
-        self.read_pos += n;
+        let n = buf.len().min(self.data.len() - self.pos);
+        buf[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
+        self.pos += n;
         Ok(n)
     }
+}
+
+fn write_sealed(
+    stream: &mut (impl Write + ?Sized), outgoing: &mut Vec<u8>, buf: &[u8],
+    seal: impl FnOnce(&[u8], &mut [u8]) -> Result<usize, snow::Error>,
+) -> io::Result<usize> {
+    let limit = MAX_SEGMENT - TAG_SIZE;
+    let n = buf.len().min(limit - outgoing.len());
+    outgoing.extend_from_slice(&buf[..n]);
+    if outgoing.len() == limit {
+        send_segment(stream, outgoing, seal)?;
+    }
+    Ok(n)
+}
+
+fn flush_sealed(
+    stream: &mut (impl Write + ?Sized), outgoing: &mut Vec<u8>,
+    seal: impl FnOnce(&[u8], &mut [u8]) -> Result<usize, snow::Error>,
+) -> io::Result<()> {
+    if !outgoing.is_empty() {
+        send_segment(stream, outgoing, seal)?;
+    }
+    stream.flush()
+}
+
+fn send_segment(
+    stream: &mut (impl Write + ?Sized), outgoing: &mut Vec<u8>,
+    seal: impl FnOnce(&[u8], &mut [u8]) -> Result<usize, snow::Error>,
+) -> io::Result<()> {
+    let mut sealed = vec![0u8; outgoing.len() + TAG_SIZE];
+    let n = seal(outgoing, &mut sealed).map_err(io::Error::other)?;
+    outgoing.clear();
+    write_segment(stream, &sealed[..n])
 }
 
 /// Shortens the timeouts for the handshake and returns the ones to restore afterwards.
