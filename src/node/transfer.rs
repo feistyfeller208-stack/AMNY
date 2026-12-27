@@ -116,13 +116,23 @@ fn estimate_bytes_per_node(file_size: u64, known_others: usize) -> u64 {
     (TOTAL_SHARES as u64 * file_size * holders) / nodes
 }
 
+/// Where a fragment is most likely to be. We always look here too: whoever sent it may know
+/// fewer nodes than we do, and so have chosen us where we would not.
+fn holders_to_ask(node: &Node, position: &str) -> Vec<Holder> {
+    let mut holders = node.ranked(position);
+    let ours = holders.iter().position(|h| matches!(h, Holder::Local));
+    holders.truncate(MAX_PROBE_HOLDERS);
+    if ours.is_some_and(|i| i >= MAX_PROBE_HOLDERS) { holders.push(Holder::Local); }
+    holders
+}
+
 /// Tells every node that may hold a fragment of these chunks to delete it.
 fn remove_chunks(node: &Node, pool: &mut Pool, shared: &[u8], file_id: &str, chunks: impl Iterator<Item = u32>) {
     for chunk_index in chunks {
         for fragment_index in 0..TOTAL_SHARES {
             let position = derive_position(shared, file_id, chunk_index, fragment_index);
             let token = derive_delete_token(shared, &position);
-            for holder in node.ranked(&position).into_iter().take(MAX_PROBE_HOLDERS) {
+            for holder in holders_to_ask(node, &position) {
                 let _ = node.delete_at(pool, &holder, &position, &token);
             }
         }
@@ -194,7 +204,7 @@ fn place_file(
     if size == 0 { return Err("File is empty".to_string().into()); }
     if size > MAX_FILE_SIZE { return Err("File exceeds the maximum allowed size".to_string().into()); }
 
-    let needed = estimate_bytes_per_node(size, node.known_nodes().len());
+    let needed = estimate_bytes_per_node(size, node.node_count());
     let free = node.store_free_bytes();
     if needed > free {
         let mb = |b: u64| b / (1024 * 1024);
@@ -270,7 +280,7 @@ fn place_file(
         let started = sending_order(total_chunks).take(chunks_started as usize);
         remove_chunks(node, &mut pool, shared.as_bytes(), &file_id, started);
         let offline = pool.unreachable();
-        let outcome = match offline_note(&offline, node.known_nodes().len()) {
+        let outcome = match offline_note(&offline, node.node_count()) {
             Some(note) => format!("{}. Fragments left there expire within 3 days.", note),
             None => "The fragments already placed were removed.".to_string(),
         };
@@ -320,7 +330,7 @@ fn fetch_chunk(
         let position = derive_position(shared, file_id, chunk_index, fragment_index);
         
         // Try each holder in order of distance until one gives us a valid fragment
-        for holder in node.ranked(&position).into_iter().take(MAX_PROBE_HOLDERS) {
+        for holder in holders_to_ask(node, &position) {
             if let Ok(Some(frag)) = node.get_at(pool, &holder, &position) {
                 
                 // N8 Fix: Test the data BEFORE accepting it.
@@ -349,7 +359,7 @@ fn fetch_and_decode(node: &Node, pool: &mut Pool, shared: &[u8], file_id: &str, 
     }
     let parts = fetch_chunk(node, pool, shared, file_id, chunk_index, TOTAL_SHARES as usize);
     if parts.len() < THRESHOLD as usize {
-        let note = offline_note(&pool.unreachable(), node.known_nodes().len()).map(|n| format!("\n{}", n)).unwrap_or_default();
+        let note = offline_note(&pool.unreachable(), node.node_count()).map(|n| format!("\n{}", n)).unwrap_or_default();
         return Err(format!("Chunk {}: only {} of {} fragments reachable.{}", chunk_index + 1, parts.len(), THRESHOLD, note));
     }
     HenziTrace::decode_chunk(&parts, shared, file_id).map(Some).map_err(|e| format!("Chunk {}: {}", chunk_index + 1, e))

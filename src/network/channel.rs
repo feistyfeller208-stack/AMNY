@@ -8,7 +8,7 @@
 use sodiumoxide::crypto::box_::SecretKey;
 use snow::{Builder, HandshakeState, TransportState};
 use std::io::{self, Read, Write};
-use std::net::TcpStream;
+use std::net::{IpAddr, TcpStream};
 use std::time::Duration;
 
 const NOISE_PATTERN: &str = "Noise_XX_25519_ChaChaPoly_SHA256";
@@ -24,6 +24,8 @@ pub type Timeouts = (Option<Duration>, Option<Duration>);
 pub trait Wire: Read + Write + Send {
     fn timeouts(&self) -> Timeouts;
     fn set_timeouts(&mut self, timeouts: Timeouts);
+    /// Where the other side really is, or the relay in between.
+    fn remote_ip(&self) -> Option<IpAddr>;
 }
 
 impl Wire for TcpStream {
@@ -34,6 +36,7 @@ impl Wire for TcpStream {
         self.set_read_timeout(timeouts.0).ok();
         self.set_write_timeout(timeouts.1).ok();
     }
+    fn remote_ip(&self) -> Option<IpAddr> { self.peer_addr().ok().map(|a| a.ip()) }
 }
 
 pub struct Channel {
@@ -75,6 +78,10 @@ impl Channel {
     /// The public key the other side proved it owns, in lowercase hex.
     pub fn remote_key(&self) -> &str {
         &self.remote_key
+    }
+
+    pub fn remote_ip(&self) -> Option<IpAddr> {
+        self.stream.remote_ip()
     }
 
     fn finish(mut stream: impl Wire + 'static, hs: HandshakeState, remote_key: String, timeouts: Timeouts) -> Result<Channel, String> {

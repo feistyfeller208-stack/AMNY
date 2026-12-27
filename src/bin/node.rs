@@ -298,7 +298,7 @@ fn run() -> Result<(), String> {
                             let known = node.known_nodes();
                             if count == 0 {
                                 println!("{}", nothing_found(&contact.name, &contact.public_key_hex, &my_hex, &known, &unreachable));
-                            } else if let Some(note) = offline_note(&unreachable, known.len()) {
+                            } else if let Some(note) = offline_note(&unreachable, node.node_count()) {
                                 println!("{}\nThere may be more files waiting there.", note);
                             }
                             break;
@@ -328,7 +328,11 @@ fn run() -> Result<(), String> {
                         short(&e.public_key),
                         direct,
                         libp2p,
-                        if e.failures > 0 { "  (not responding)" } else { "" }
+                        match (e.checked, e.failures) {
+                            (false, _) => "  (not reached, so not used)",
+                            (true, 0) => "",
+                            (true, _) => "  (not responding)",
+                        }
                     );
                 }
             }
