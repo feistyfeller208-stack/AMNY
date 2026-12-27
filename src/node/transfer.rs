@@ -12,7 +12,7 @@ use crate::henzi::trace::{
     HenziTrace, DEFAULT_TTL_SECS, CHUNK_SIZE, MAX_FILE_SIZE, THRESHOLD, TOTAL_SHARES,
 };
 use crate::network::nodes::Holder;
-use crate::node::explain::offline_note;
+use crate::node::explain::{offline_note, skipped_note};
 use crate::node::runtime::{Node, Pool};
 
 pub const REPLICAS: usize = 3;
@@ -93,11 +93,30 @@ fn unique_path(dir: &Path, name: &str) -> PathBuf {
 pub struct SendReport {
     pub file_id: String, pub chunks: u32, pub fragments: usize, pub bytes: u64,
     pub min_replicas: usize, pub min_remote_replicas: usize,
+    /// How many nodes saw our IP address while storing it.
+    pub seen_by: usize,
+    /// The nodes in between, which also see it, and whether one of them holds some of the pieces.
+    pub asked: Vec<String>,
+    pub middle_holds: bool,
 }
+
+/// The two nodes that `receiver` goes through to collect what `sender` sends. Both work them
+/// out on their own, from the secret they share, and the sender stores nothing there if
+/// there are enough others. So they see who collects something, but have nothing to tell what.
+fn receivers_middles(node: &Node, shared: &[u8], sender: &str, receiver: &str) -> Vec<String> {
+    let place = derive_position(shared, &format!("in between for {}", sender), 0, 0);
+    node.ranked(&place).into_iter().filter_map(|h| match h {
+        Holder::Remote(e) if e.public_key != sender && e.public_key != receiver => Some(e.public_key),
+        _ => None,
+    }).take(2).collect()
+}
+
+const NOT_SENT: &str = "Not sent, because other nodes would have seen your IP address.\n\
+                        Try again when at least 2 other nodes are online.";
 
 fn place_fragment(node: &Node, pool: &mut Pool, position: &str, frag: &Fragment) -> Result<(usize, usize), String> {
     let mut total = 0; let mut remote = 0; let mut last_err = "no node was reachable".to_string();
-    for holder in node.ranked(position) {
+    for holder in pool.middles_last(node, node.ranked(position)) {
         if total >= REPLICAS { break; }
         match node.put_at(pool, &holder, position, frag) {
             Ok(()) => {
@@ -107,6 +126,8 @@ fn place_fragment(node: &Node, pool: &mut Pool, position: &str, frag: &Fragment)
             Err(e) => last_err = e,
         }
     }
+    // Then the file would only be here, and that is not what sending means.
+    if remote == 0 && pool.skipped() > 0 { return Err(NOT_SENT.to_string()); }
     if total == 0 { Err(last_err) } else { Ok((total, remote)) }
 }
 
@@ -133,6 +154,7 @@ fn remove_chunks(node: &Node, pool: &mut Pool, shared: &[u8], file_id: &str, chu
             let position = derive_position(shared, file_id, chunk_index, fragment_index);
             let token = derive_delete_token(shared, &position);
             for holder in holders_to_ask(node, &position) {
+                if !pool.should_delete_at(node, &holder) { continue; }
                 let _ = node.delete_at(pool, &holder, &position, &token);
             }
         }
@@ -229,7 +251,7 @@ fn place_file(
     let expires_at = now_secs() + DEFAULT_TTL_SECS;
 
     let mut file = fs::File::open(path).map_err(|e| format!("Cannot open file: {}", e))?;
-    let mut pool = Pool::new();
+    let mut pool = Pool::for_sending(receivers_middles(node, shared.as_bytes(), &node.my_hex, &contact_hex.to_lowercase()));
     let mut chunks_started = 0u32;
     let mut first_chunk_fragments = 0u8;
     let mut fragments = 0usize;
@@ -264,7 +286,9 @@ fn place_file(
                     data: ef.data 
                 };
                 let (total, remote) = place_fragment(node, &mut pool, &ef.position, &frag)
-                    .map_err(|reason| format!("Could not store fragment {} of chunk {}: {}", ef.fragment_index, chunk_index + 1, reason))?;
+                    .map_err(|reason| if reason == NOT_SENT { reason } else {
+                        format!("Could not store fragment {} of chunk {}: {}", ef.fragment_index, chunk_index + 1, reason)
+                    })?;
                 
                 if chunk_index == 0 { first_chunk_fragments += 1; }
                 min_replicas = min_replicas.min(total);
@@ -279,30 +303,38 @@ fn place_file(
     if let Err(e) = outcome {
         let started = sending_order(total_chunks).take(chunks_started as usize);
         remove_chunks(node, &mut pool, shared.as_bytes(), &file_id, started);
-        let offline = pool.unreachable();
-        let outcome = match offline_note(&offline, node.node_count()) {
+        let outcome = match offline_note(&pool.unreachable(), node.node_count()) {
             Some(note) => format!("{}. Fragments left there expire within 3 days.", note),
+            None if pool.left_behind() => "Fragments left on other nodes expire within 3 days.".to_string(),
             None => "The fragments already placed were removed.".to_string(),
         };
         return Err(SendError {
             message: format!("{}\n{}", e, outcome),
-            nothing_left: offline.is_empty() && first_chunk_fragments < THRESHOLD,
+            nothing_left: !pool.left_behind() && first_chunk_fragments < THRESHOLD,
         });
     }
 
     Ok(SendReport {
         file_id, chunks: total_chunks, fragments, bytes: size, min_replicas, min_remote_replicas: min_remote,
+        seen_by: pool.seen_by(), asked: pool.asked(), middle_holds: pool.middle_may_hold(node),
     })
 }
 
 pub struct ReceiveReport {
     pub saved_to: PathBuf, pub filename: String, pub bytes: u64, pub sequence: u64,
+    /// How many nodes saw our IP address while we collected it.
+    pub seen_by: usize,
+    /// The nodes in between, which also see it, and whether one of them may have held some
+    /// of the pieces.
+    pub asked: Vec<String>,
+    pub middle_holds: bool,
 }
 
 pub enum Received {
     File(ReceiveReport),
-    /// Nothing was found, but these nodes did not answer, so they may hold something.
-    Nothing { unreachable: Vec<String> },
+    /// Nothing was found, but these nodes did not answer, so they may hold something. So may
+    /// the ones that were `skipped`, because they would have seen our IP address.
+    Nothing { unreachable: Vec<String>, skipped: usize },
 }
 
 impl Received {
@@ -330,7 +362,7 @@ fn fetch_chunk(
         let position = derive_position(shared, file_id, chunk_index, fragment_index);
         
         // Try each holder in order of distance until one gives us a valid fragment
-        for holder in holders_to_ask(node, &position) {
+        for holder in pool.middles_last(node, holders_to_ask(node, &position)) {
             if let Ok(Some(frag)) = node.get_at(pool, &holder, &position) {
                 
                 // N8 Fix: Test the data BEFORE accepting it.
@@ -359,7 +391,8 @@ fn fetch_and_decode(node: &Node, pool: &mut Pool, shared: &[u8], file_id: &str, 
     }
     let parts = fetch_chunk(node, pool, shared, file_id, chunk_index, TOTAL_SHARES as usize);
     if parts.len() < THRESHOLD as usize {
-        let note = offline_note(&pool.unreachable(), node.node_count()).map(|n| format!("\n{}", n)).unwrap_or_default();
+        let notes = [offline_note(&pool.unreachable(), node.node_count()), skipped_note(pool.skipped())];
+        let note: String = notes.into_iter().flatten().map(|n| format!("\n{}", n)).collect();
         return Err(format!("Chunk {}: only {} of {} fragments reachable.{}", chunk_index + 1, parts.len(), THRESHOLD, note));
     }
     HenziTrace::decode_chunk(&parts, shared, file_id).map(Some).map_err(|e| format!("Chunk {}: {}", chunk_index + 1, e))
@@ -369,7 +402,7 @@ pub fn receive_next(
     node: &Node, our_secret: &SecretKey, contact_hex: &str, start_sequence: u64, out_dir: &Path, name_override: Option<&str>, progress: &mut dyn FnMut(&str),
 ) -> Result<Received, String> {
     let shared = shared_with(contact_hex, our_secret)?;
-    let mut pool = Pool::new();
+    let mut pool = Pool::for_collecting(receivers_middles(node, shared.as_bytes(), &contact_hex.to_lowercase(), &node.my_hex));
 
     for sequence in start_sequence..start_sequence + SEQUENCE_WINDOW {
         let file_id = HenziTrace::derive_file_id(shared.as_bytes(), contact_hex, sequence);
@@ -424,7 +457,10 @@ pub fn receive_next(
 
         remove_chunks(node, &mut pool, shared.as_bytes(), &file_id, 0..total);
 
-        return Ok(Received::File(ReceiveReport { saved_to: final_path, filename: name, bytes, sequence }));
+        return Ok(Received::File(ReceiveReport {
+            saved_to: final_path, filename: name, bytes, sequence,
+            seen_by: pool.seen_by(), asked: pool.asked(), middle_holds: pool.middle_may_hold(node),
+        }));
     }
-    Ok(Received::Nothing { unreachable: pool.unreachable() })
+    Ok(Received::Nothing { unreachable: pool.unreachable(), skipped: pool.skipped() })
 }

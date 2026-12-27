@@ -27,6 +27,7 @@ fn spawn(name: &str) -> T {
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
     let node = Node::start(&keys, 0, dir.clone()).unwrap();
+    node.ask_before_being_seen(|| true);
     T { node, keys, dir }
 }
 
@@ -50,7 +51,7 @@ fn made_up() -> PeerWire {
 /// Announces `keys` to `to` the way a node at `port` would.
 fn announce(keys: &KeyPair, to: &T, port: u16) -> Message {
     let mut c = Channel::connect(dial("127.0.0.1", to.node.port, 3).unwrap(), &keys.secret, None, None).unwrap();
-    write_frame(&mut c, &Message::Announce { port, advertised_addr: None, p2p: vec![] }, &[]).unwrap();
+    write_frame(&mut c, &Message::Announce { port, advertised_addr: None, p2p: vec![], version: 1 }, &[]).unwrap();
     read_frame(&mut c).unwrap().0
 }
 
@@ -76,7 +77,7 @@ fn attacker() -> Attacker {
                 while let Ok((msg, _)) = read_frame(&mut c) {
                     let reply = match msg {
                         Message::Announce { .. } => Message::Welcome {
-                            peers: (0..64).map(|_| made_up()).collect(), advertised_addr: None, p2p: vec![],
+                            peers: (0..64).map(|_| made_up()).collect(), advertised_addr: None, p2p: vec![], version: 1,
                         },
                         _ => Message::Ack,
                     };
@@ -109,11 +110,13 @@ fn made_up_nodes_get_no_place_in_the_list() {
     assert_eq!(peers.into_iter().map(|p| p.public_key).collect::<Vec<_>>(), vec![bad_key]);
 
     // An honest node still gets in, and uses only what is there.
-    let b = spawn("mb");
-    b.node.join(&address(&a)).unwrap();
-    assert!(used(&a).contains(&b.keys.public_key_hex()));
-    assert_eq!(used(&b).len(), 2);
-    assert_eq!(send(&b), 2);
+    let [b, c] = [spawn("mb"), spawn("mc")];
+    for t in [&c, &b] {
+        t.node.join(&address(&a)).unwrap();
+        assert!(used(&a).contains(&t.keys.public_key_hex()));
+    }
+    assert_eq!(used(&b).len(), 3);
+    assert!(send(&b) >= 2);
 }
 
 #[test]
@@ -208,7 +211,7 @@ fn an_attacker_who_keeps_us_busy_does_not_delay_others() {
     let port = silent.local_addr().unwrap().port();
     for _ in 0..40 {
         let mut c = Channel::connect(dial("127.0.0.1", a.node.port, 3).unwrap(), &KeyPair::generate().secret, None, None).unwrap();
-        write_frame(&mut c, &Message::Announce { port, advertised_addr: None, p2p: vec![] }, &[]).unwrap();
+        write_frame(&mut c, &Message::Announce { port, advertised_addr: None, p2p: vec![], version: 1 }, &[]).unwrap();
         thread::spawn(move || read_frame(&mut c).map(|_| ()));
     }
     thread::sleep(std::time::Duration::from_millis(500));

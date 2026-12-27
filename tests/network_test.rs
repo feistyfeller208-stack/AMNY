@@ -29,6 +29,7 @@ fn spawn(name: &str) -> T {
     let keys = KeyPair::generate();
     let dir = scratch(name);
     let node = Node::start(&keys, 0, dir.clone()).unwrap();
+    node.ask_before_being_seen(|| true);
     T { node, keys, dir }
 }
 
