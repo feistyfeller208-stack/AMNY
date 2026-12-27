@@ -49,7 +49,7 @@ fn made_up() -> PeerWire {
 
 /// Announces `keys` to `to` the way a node at `port` would.
 fn announce(keys: &KeyPair, to: &T, port: u16) -> Message {
-    let mut c = Channel::connect(dial("127.0.0.1", to.node.port, 3).unwrap(), &keys.secret, None).unwrap();
+    let mut c = Channel::connect(dial("127.0.0.1", to.node.port, 3).unwrap(), &keys.secret, None, None).unwrap();
     write_frame(&mut c, &Message::Announce { port, advertised_addr: None, p2p: vec![] }, &[]).unwrap();
     read_frame(&mut c).unwrap().0
 }
@@ -72,7 +72,7 @@ fn attacker() -> Attacker {
             count.fetch_add(1, Ordering::SeqCst);
             let keys = Arc::clone(&now.lock().unwrap());
             thread::spawn(move || {
-                let Ok(mut c) = Channel::accept(stream, &keys.secret) else { return };
+                let Ok(mut c) = Channel::accept(stream, &keys.secret, None) else { return };
                 while let Ok((msg, _)) = read_frame(&mut c) {
                     let reply = match msg {
                         Message::Announce { .. } => Message::Welcome {
@@ -207,7 +207,7 @@ fn an_attacker_who_keeps_us_busy_does_not_delay_others() {
     let silent = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = silent.local_addr().unwrap().port();
     for _ in 0..40 {
-        let mut c = Channel::connect(dial("127.0.0.1", a.node.port, 3).unwrap(), &KeyPair::generate().secret, None).unwrap();
+        let mut c = Channel::connect(dial("127.0.0.1", a.node.port, 3).unwrap(), &KeyPair::generate().secret, None, None).unwrap();
         write_frame(&mut c, &Message::Announce { port, advertised_addr: None, p2p: vec![] }, &[]).unwrap();
         thread::spawn(move || read_frame(&mut c).map(|_| ()));
     }

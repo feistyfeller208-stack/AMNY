@@ -40,7 +40,7 @@ fn count_files(t: &T) -> usize {
 }
 
 fn connect_as(keys: &KeyPair, port: u16) -> Channel {
-    Channel::connect(dial("127.0.0.1", port, 3).unwrap(), &keys.secret, None).unwrap()
+    Channel::connect(dial("127.0.0.1", port, 3).unwrap(), &keys.secret, None, None).unwrap()
 }
 
 fn ask(port: u16, msg: Message, body: &[u8]) -> Message {
@@ -198,7 +198,7 @@ fn spy() -> Spy {
         for stream in listener.incoming().flatten() {
             let (keys, seen) = (Arc::clone(&keys), Arc::clone(&seen));
             thread::spawn(move || {
-                let Ok(mut c) = Channel::accept(stream, &keys.secret) else { return };
+                let Ok(mut c) = Channel::accept(stream, &keys.secret, None) else { return };
                 while let Ok((msg, _)) = read_frame(&mut c) {
                     let reply = match msg {
                         Message::Announce { .. } => Message::Welcome { peers: vec![], advertised_addr: None, p2p: vec![] },

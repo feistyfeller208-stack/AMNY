@@ -174,7 +174,7 @@ fn storage_requests_do_not_come_from_the_nodes_own_libp2p_identity() {
     let holder = P2p::start(&secret, 0, None, move |stream| {
         let (keys, seen, peer) = (Arc::clone(&holder_keys), Arc::clone(&seen), stream.peer());
         thread::spawn(move || {
-            let mut c = Channel::accept(stream, &keys.secret).unwrap();
+            let mut c = Channel::accept(stream, &keys.secret, None).unwrap();
             while let Ok((msg, _)) = read_frame(&mut c) {
                 let reply = match msg {
                     Message::Announce { .. } => Message::Welcome { peers: vec![], advertised_addr: None, p2p: vec![] },
@@ -210,11 +210,11 @@ fn checking_a_newcomer_does_not_show_it_who_stores_our_fragments() {
     let newcomer = P2p::start(&keys.secret, 0, None, move |stream| {
         log.lock().unwrap().push(stream.peer());
         let own = Arc::clone(&own);
-        thread::spawn(move || Channel::accept(stream, &own.secret).map(|_| ()));
+        thread::spawn(move || Channel::accept(stream, &own.secret, None).map(|_| ()));
     }).unwrap();
 
     let stream = newcomer.home.open(&a.node.p2p().unwrap().home.addresses()).unwrap();
-    let mut c = Channel::connect(stream, &keys.secret, None).unwrap();
+    let mut c = Channel::connect(stream, &keys.secret, None, None).unwrap();
     write_frame(&mut c, &Message::Announce { port: 0, advertised_addr: None, p2p: newcomer.home.addresses() }, &[]).unwrap();
     assert!(matches!(read_frame(&mut c), Ok((Message::Welcome { .. }, _))));
 
